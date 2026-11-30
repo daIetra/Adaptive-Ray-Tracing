@@ -118,7 +118,7 @@ void QueryVersionNames(
     versionNames.assign(queriedNames.begin(), queriedNames.end());
 }
 
-void FSRRenderModule::Init(const json&)
+void FSRRenderModule::Init([[maybe_unused]] const json& initData)
 {
     m_pTAARenderModule   = static_cast<TAARenderModule*>(GetFramework()->GetRenderModule("TAARenderModule"));
     m_pTransRenderModule = static_cast<TranslucencyRenderModule*>(GetFramework()->GetRenderModule("TranslucencyRenderModule"));
@@ -223,7 +223,14 @@ void FSRRenderModule::Init(const json&)
     const cauldron::FIQueue* pPresentQueue = cauldron::GetDevice()->GetImpl()->GetFIPresentQueue();
     const cauldron::FIQueue* pImageAcquireQueue = cauldron::GetDevice()->GetImpl()->GetFIImageAcquireQueue();
 
-    m_FrameInterpolationAvailable = pPresentQueue->queue != VK_NULL_HANDLE && pImageAcquireQueue->queue != VK_NULL_HANDLE;
+    const bool disableFrameGeneration = initData.is_object() && initData.value("DisableFrameGeneration", false);
+    if (initData.is_object() && initData.value("NativeResolution", false))
+        m_UiUpscaleMethod = Upscaler_Native;
+
+    m_FrameInterpolationAvailable = !disableFrameGeneration && pPresentQueue->queue != VK_NULL_HANDLE
+                                    && pImageAcquireQueue->queue != VK_NULL_HANDLE;
+    if (disableFrameGeneration)
+        CAUDRON_LOG_INFO(L"Frame Generation disabled by the Vulkan benchmark configuration.");
     m_AsyncComputeAvailable = m_FrameInterpolationAvailable && pAsyncComputeQueue->queue != VK_NULL_HANDLE;
 #else
     m_FrameInterpolationAvailable = true;
@@ -233,6 +240,7 @@ void FSRRenderModule::Init(const json&)
     if (!m_FrameInterpolationAvailable)
     {
         m_FrameInterpolation = false;
+        m_EnableFrameInterpolationSwapchain = false;
         s_uiRenderMode       = UICompositionMode::No_UI_Handling;
         s_uiRenderModeNextFrame = UICompositionMode::No_UI_Handling;
 		s_uiRenderModeAtDeactivation = UICompositionMode::No_UI_Handling;
@@ -1709,10 +1717,13 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::sRGBColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB : 0;
         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::PQColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ : 0;
 
+        GPUScopedProfileCapture upscaleDispatchMarker(pCmdList, L"FSR Upscaling Dispatch");
         ffx::ReturnCode retCode = ffx::Dispatch(m_UpscalingContext, dispatchUpscale);
         CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching FSR upscaling failed: %d", (uint32_t)retCode);
     }
 
+    if (m_FrameGenContext)
+    {
 #pragma FFX_PRAGMA_WARNING_PUSH
 #pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
         ffx::DispatchDescFrameGenerationPrepareV2 dispatchFgPrep{};
@@ -1885,75 +1896,75 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
             uiConfig.flags = m_DoublebufferInSwapchain ? FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING : 0;
             ffx::Configure(m_SwapChainContext, uiConfig);
         }
-    
 
-    // Dispatch frame generation, if not using the callback
-    if (m_FrameInterpolation && !m_UseCallback)
-    {
-        ffx::DispatchDescFrameGeneration dispatchFg{};
-        pSwapchainBackbuffer = cauldron::GetSwapChain()->GetBackBufferRT()->GetCurrentResource();
-            
-        dispatchFg.numGeneratedFrames = 1;
-
-        // assume symmetric letterbox
-        dispatchFg.generationRect.left = static_cast<int32_t>((resInfo.DisplayWidth - resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX) / 2);
-        dispatchFg.generationRect.top = static_cast<int32_t>((resInfo.DisplayHeight - resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY) / 2);
-        dispatchFg.generationRect.width = static_cast<int32_t>(resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX);
-        dispatchFg.generationRect.height = static_cast<int32_t>(resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY);
-        if (m_SwapChainContext)
+        // Dispatch frame generation, if not using the callback
+        if (m_FrameInterpolation && !m_UseCallback)
         {
-            backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PRESENT);
-            dispatchFg.presentColor = backbuffer;
+            ffx::DispatchDescFrameGeneration dispatchFg{};
+            pSwapchainBackbuffer = cauldron::GetSwapChain()->GetBackBufferRT()->GetCurrentResource();
+
+            dispatchFg.numGeneratedFrames = 1;
+
+            // assume symmetric letterbox
+            dispatchFg.generationRect.left = static_cast<int32_t>((resInfo.DisplayWidth - resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX) / 2);
+            dispatchFg.generationRect.top = static_cast<int32_t>((resInfo.DisplayHeight - resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY) / 2);
+            dispatchFg.generationRect.width = static_cast<int32_t>(resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX);
+            dispatchFg.generationRect.height = static_cast<int32_t>(resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY);
+            if (m_SwapChainContext)
+            {
+                backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PRESENT);
+                dispatchFg.presentColor = backbuffer;
 
 #if defined(_DX12)
-            ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListDX12 queryCmdList{};
+                ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListDX12 queryCmdList{};
 #elif defined(_VK)
-            ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListVK queryCmdList{};
+                ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListVK queryCmdList{};
 #endif
-            queryCmdList.pOutCommandList = &dispatchFg.commandList;
-            retCode = ffx::Query(m_SwapChainContext, queryCmdList);
-            CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
-                L"ffx::Query(SwapChainContext,InterpolationCommandList) returned %d", (uint32_t)retCode);
+                queryCmdList.pOutCommandList = &dispatchFg.commandList;
+                retCode = ffx::Query(m_SwapChainContext, queryCmdList);
+                CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
+                    L"ffx::Query(SwapChainContext,InterpolationCommandList) returned %d", (uint32_t)retCode);
 
 #if defined(_DX12)
-            ffx::QueryDescFrameGenerationSwapChainInterpolationTextureDX12 queryFiTexture{};
+                ffx::QueryDescFrameGenerationSwapChainInterpolationTextureDX12 queryFiTexture{};
 #elif defined(_VK)
-            ffx::QueryDescFrameGenerationSwapChainInterpolationTextureVK queryFiTexture{};
+                ffx::QueryDescFrameGenerationSwapChainInterpolationTextureVK queryFiTexture{};
 #endif
-            queryFiTexture.pOutTexture = &dispatchFg.outputs[0];
-            retCode = ffx::Query(m_SwapChainContext, queryFiTexture);
-            CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
-                L"ffx::Query(SwapChainContext,InterpolationTexture) returned %d", (uint32_t)retCode);
-        }
-        else
-        {
-            backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-            dispatchFg.presentColor = backbuffer;
+                queryFiTexture.pOutTexture = &dispatchFg.outputs[0];
+                retCode = ffx::Query(m_SwapChainContext, queryFiTexture);
+                CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
+                    L"ffx::Query(SwapChainContext,InterpolationTexture) returned %d", (uint32_t)retCode);
+            }
+            else
+            {
+                backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+                dispatchFg.presentColor = backbuffer;
 
 #if defined(_VK)
-            dispatchFg.commandList = pCmdList->GetImpl()->VKCmdBuffer();
+                dispatchFg.commandList = pCmdList->GetImpl()->VKCmdBuffer();
 #elif defined(_DX12)
-            dispatchFg.commandList = pCmdList->GetImpl()->DX12CmdList();
+                dispatchFg.commandList = pCmdList->GetImpl()->DX12CmdList();
 #endif
 
-            dispatchFg.outputs[0] =
-                SDKWrapper::ffxGetResourceApi(m_pInterpolationOutput->GetResource(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-        }
-            
-        dispatchFg.frameID = m_FrameID;
-        dispatchFg.reset = m_ResetFrameInterpolation;
+                dispatchFg.outputs[0] =
+                    SDKWrapper::ffxGetResourceApi(m_pInterpolationOutput->GetResource(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+            }
 
-        const cauldron::SwapChain* swapChain = cauldron::GetSwapChain();
-        dispatchFg.backbufferTransferFunction = SDKWrapper::GetFfxApiBackbufferTransferFunction(swapChain->GetSwapChainDisplayMode());
+            dispatchFg.frameID = m_FrameID;
+            dispatchFg.reset = m_ResetFrameInterpolation;
 
-        const HDRMetadata& hdrMetaData = swapChain->GetHDRMetaData();
-        dispatchFg.minMaxLuminance[0] = hdrMetaData.MinLuminance;
-        dispatchFg.minMaxLuminance[1] = hdrMetaData.MaxLuminance;
-        {
-            // Acquire lock if app dispatch frame generation directly
-            cauldron::FGContextScopeLock lock(true);
-            retCode = ffx::Dispatch(m_FrameGenContext, dispatchFg);
-            CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching Frame Generation failed: %d", (uint32_t)retCode);
+            const cauldron::SwapChain* swapChain = cauldron::GetSwapChain();
+            dispatchFg.backbufferTransferFunction = SDKWrapper::GetFfxApiBackbufferTransferFunction(swapChain->GetSwapChainDisplayMode());
+
+            const HDRMetadata& hdrMetaData = swapChain->GetHDRMetaData();
+            dispatchFg.minMaxLuminance[0] = hdrMetaData.MinLuminance;
+            dispatchFg.minMaxLuminance[1] = hdrMetaData.MaxLuminance;
+            {
+                // Acquire lock if app dispatch frame generation directly
+                cauldron::FGContextScopeLock lock(true);
+                retCode = ffx::Dispatch(m_FrameGenContext, dispatchFg);
+                CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching Frame Generation failed: %d", (uint32_t)retCode);
+            }
         }
     }
 
