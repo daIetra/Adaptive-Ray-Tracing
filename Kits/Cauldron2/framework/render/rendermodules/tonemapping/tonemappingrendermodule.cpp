@@ -36,9 +36,9 @@
 
 
 #define FFX_CPU
-#include "../../../../../../FidelityFX/upscalers/fsr3/include/ffx_spd.h"
-#include "../../../../../../FidelityFX/api/internal/gpu/ffx_core.h"
-#include "../../../../../../FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h"
+#include "../../../../../FidelityFX/upscalers/fsr3/include/ffx_spd.h"
+#include "../../../../../FidelityFX/api/internal/gpu/ffx_core.h"
+#include "../../../../../FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h"
 
 using namespace cauldron;
 
