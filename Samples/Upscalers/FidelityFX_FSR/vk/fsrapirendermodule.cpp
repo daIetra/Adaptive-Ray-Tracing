@@ -151,7 +151,9 @@ void FSRRenderModule::Init(const json& initData)
     const cauldron::FIQueue* pPresentQueue = cauldron::GetDevice()->GetImpl()->GetFIPresentQueue();
     const cauldron::FIQueue* pImageAcquireQueue = cauldron::GetDevice()->GetImpl()->GetFIImageAcquireQueue();
 
-    m_FrameInterpolationAvailable = pPresentQueue->queue != VK_NULL_HANDLE && pImageAcquireQueue->queue != VK_NULL_HANDLE;
+    const bool disableFrameGeneration = initData.is_object() && initData.value("DisableFrameGeneration", false);
+    m_FrameInterpolationAvailable = !disableFrameGeneration && pPresentQueue->queue != VK_NULL_HANDLE
+                                    && pImageAcquireQueue->queue != VK_NULL_HANDLE;
     m_AsyncComputeAvailable = m_FrameInterpolationAvailable && pAsyncComputeQueue->queue != VK_NULL_HANDLE;
 
     if (!m_FrameInterpolationAvailable)
@@ -1401,6 +1403,7 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::sRGBColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB : 0;
         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::PQColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ : 0;
 
+        GPUScopedProfileCapture upscaleDispatchMarker(pCmdList, L"FSR Upscaling Dispatch");
         ffx::ReturnCode retCode = ffx::Dispatch(m_UpscalingContext, dispatchUpscale);
         CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching FSR upscaling failed: %d", (uint32_t)retCode);
     }

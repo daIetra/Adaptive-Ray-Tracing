@@ -29,6 +29,9 @@
         ],
 
         "RenderModuleOverrides": {
+            "FSRApiRenderModule": {
+                "DisableFrameGeneration": true
+            },
             "SkyDomeRenderModule": {
                 "Procedural": true
             }
