@@ -48,7 +48,6 @@ Built on AMD FidelityFX SDK 2.4.0 and Cauldron 2. Upstream components retain the
 
 ## Source and documentation
 
-- [Source code — main branch](https://github.com/daIetra/Adaptive-Ray-Tracing/tree/main)
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
