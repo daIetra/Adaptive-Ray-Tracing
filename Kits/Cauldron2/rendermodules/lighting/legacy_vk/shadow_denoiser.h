@@ -28,6 +28,8 @@ namespace cauldron::legacy_vk
     using CreateShadowDenoiser = uint32_t (*)(VkDevice, VkPhysicalDevice, uint32_t, uint32_t, bool, void**);
     using DestroyShadowDenoiser = void (*)(void*);
     using DispatchShadowDenoiser = uint32_t (*)(void*, const ShadowFrame&);
+    using ShadowDenoiserMarker = void (*)(void*, const char*);
+    using DispatchProfiledShadowDenoiser = uint32_t (*)(void*, const ShadowFrame&, ShadowDenoiserMarker, void*);
 
     struct Buffer
     {

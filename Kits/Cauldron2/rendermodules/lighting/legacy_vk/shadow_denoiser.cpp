@@ -5,11 +5,46 @@
 #include <FidelityFX/host/ffx_classifier.h>
 
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 
 namespace
 {
+    struct ShadowMarkers
+    {
+        cauldron::legacy_vk::ShadowDenoiserMarker callback;
+        void* payload;
+        FfxScheduleGpuJobFunc schedule;
+        uint32_t pass = 0;
+    };
+    thread_local ShadowMarkers* markers = nullptr;
+
+    FfxErrorCode ScheduleShadowJob(FfxInterface* backend, const FfxGpuJobDescription* job)
+    {
+        static constexpr const wchar_t* labels[] = {
+            L"AMD denoiser prepare mask", L"AMD denoiser reproject and classify",
+            L"AMD denoiser filter 0", L"AMD denoiser filter 1", L"AMD denoiser filter 2"
+        };
+        if (!markers->callback || job->jobType != FFX_GPU_JOB_COMPUTE || markers->pass >= std::size(labels))
+            return markers->schedule(backend, job);
+        auto named = *job;
+        wcscpy_s(named.jobLabel, labels[markers->pass++]);
+        return markers->schedule(backend, &named);
+    }
+
+    void VKAPI_CALL BeginShadowMarker(VkCommandBuffer, const VkDebugUtilsLabelEXT* label)
+    {
+        if (markers && markers->callback)
+            markers->callback(markers->payload, label->pLabelName);
+    }
+
+    void VKAPI_CALL EndShadowMarker(VkCommandBuffer)
+    {
+        if (markers && markers->callback)
+            markers->callback(markers->payload, nullptr);
+    }
+
     PFN_vkVoidFunction VKAPI_CALL GetLegacyDeviceProc(VkDevice device, const char* name)
     {
         const auto address = vkGetDeviceProcAddr(device, name);
@@ -18,10 +53,20 @@ namespace
         return address;
     }
 
+    PFN_vkVoidFunction VKAPI_CALL GetShadowDeviceProc(VkDevice device, const char* name)
+    {
+        if (std::strcmp(name, "vkCmdBeginDebugUtilsLabelEXT") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(BeginShadowMarker);
+        if (std::strcmp(name, "vkCmdEndDebugUtilsLabelEXT") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(EndShadowMarker);
+        return GetLegacyDeviceProc(device, name);
+    }
+
     struct Context
     {
         FfxDenoiserContext effect{};
         std::unique_ptr<unsigned char[]> scratch;
+        FfxScheduleGpuJobFunc schedule = nullptr;
     };
 
     struct ClassifierContext
@@ -55,15 +100,23 @@ extern "C" __declspec(dllexport) uint32_t CauldronCreateShadowDenoiser(
     context->scratch.reset(new (std::nothrow) unsigned char[bytes]{});
     if (!context->scratch)
         return FFX_ERROR_OUT_OF_MEMORY;
-    VkDeviceContext vkContext{device, physicalDevice, GetLegacyDeviceProc};
+    VkDeviceContext vkContext{device, physicalDevice, GetShadowDeviceProc};
     FfxDenoiserContextDescription setup{};
     const auto error = ffxGetInterfaceVK(&setup.backendInterface, ffxGetDeviceVK(&vkContext),
         context->scratch.get(), bytes, FFX_DENOISER_CONTEXT_COUNT);
     if (error != FFX_OK)
         return error;
+    context->schedule = setup.backendInterface.fpScheduleGpuJob;
+    setup.backendInterface.fpScheduleGpuJob = [](FfxInterface* backend, const FfxGpuJobDescription* job) {
+        return ScheduleShadowJob(backend, job);
+    };
     setup.flags = FFX_DENOISER_SHADOWS | (invertedDepth ? FFX_DENOISER_ENABLE_DEPTH_INVERTED : 0);
     setup.windowSize = {width, height};
+    ShadowMarkers scope{nullptr, nullptr, context->schedule};
+    auto* previous = markers;
+    markers = &scope;
     const auto status = ffxDenoiserContextCreate(&context->effect, &setup);
+    markers = previous;
     if (status == FFX_OK)
         *result = context.release();
     return status;
@@ -73,11 +126,23 @@ extern "C" __declspec(dllexport) void CauldronDestroyShadowDenoiser(void* handle
 {
     auto context = std::unique_ptr<Context>(static_cast<Context*>(handle));
     if (context)
+    {
+        ShadowMarkers scope{nullptr, nullptr, context->schedule};
+        auto* previous = markers;
+        markers = &scope;
         ffxDenoiserContextDestroy(&context->effect);
+        markers = previous;
+    }
 }
 
-extern "C" __declspec(dllexport) uint32_t CauldronDispatchShadowDenoiser(void* handle, const cauldron::legacy_vk::ShadowFrame& frame)
+extern "C" __declspec(dllexport) uint32_t CauldronDispatchProfiledShadowDenoiser(
+    void* handle, const cauldron::legacy_vk::ShadowFrame& frame,
+    cauldron::legacy_vk::ShadowDenoiserMarker callback, void* payload)
 {
+    auto* context = static_cast<Context*>(handle);
+    ShadowMarkers scope{callback, payload, context->schedule};
+    auto* previous = markers;
+    markers = &scope;
     FfxDenoiserShadowsDispatchDescription dispatch{};
     dispatch.commandList = ffxGetCommandListVK(frame.commandBuffer);
     dispatch.hitMaskResults = Translate(frame.hitMask, FFX_RESOURCE_STATE_GENERIC_READ);
@@ -95,7 +160,14 @@ extern "C" __declspec(dllexport) uint32_t CauldronDispatchShadowDenoiser(void* h
     std::memcpy(dispatch.projectionInverse, frame.projectionInverse, sizeof(dispatch.projectionInverse));
     std::memcpy(dispatch.reprojectionMatrix, frame.reprojection, sizeof(dispatch.reprojectionMatrix));
     std::memcpy(dispatch.viewProjectionInverse, frame.viewProjectionInverse, sizeof(dispatch.viewProjectionInverse));
-    return ffxDenoiserContextDispatchShadows(&static_cast<Context*>(handle)->effect, &dispatch);
+    const auto result = ffxDenoiserContextDispatchShadows(&context->effect, &dispatch);
+    markers = previous;
+    return result;
+}
+
+extern "C" __declspec(dllexport) uint32_t CauldronDispatchShadowDenoiser(void* handle, const cauldron::legacy_vk::ShadowFrame& frame)
+{
+    return CauldronDispatchProfiledShadowDenoiser(handle, frame, nullptr, nullptr);
 }
 
 extern "C" __declspec(dllexport) uint32_t CauldronCreateShadowClassifier(
