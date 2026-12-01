@@ -3,6 +3,8 @@ param(
     [ValidateSet('classic','native','adaptive','switch')][string]$Layout = 'classic',
     [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
+    [ValidateRange(0,48)][int]$ShadowRays = 1,
+    [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
     [string]$BinaryDir = "$PSScriptRoot/x64/Release"
 )
@@ -19,7 +21,11 @@ $options.RayTracingLayout = $Layout
 $options.BenchmarkRawTimings = $true
 if (!$options.Contains('Presentation')) { $options.Presentation = @{} }
 $options.Presentation.Vsync = $false
-$options.RenderModuleOverrides.LightingRenderModule = @{ RayTracedShadows = $true }
+$options.RenderModuleOverrides.LightingRenderModule = @{
+    RayTracedShadows = $true
+    ShadowRays = $ShadowRays
+    ReflectionRange = $ReflectionRange
+}
 $options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
 $options.RenderModuleOverrides.FSRApiRenderModule.NativeResolution = !($Fsr -or $FsrNativeAA)
 $options.RenderModuleOverrides.FSRApiRenderModule.FsrNativeAA = [bool]$FsrNativeAA

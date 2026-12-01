@@ -34,10 +34,10 @@
 #include "../../core/scene.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace cauldron
 {
@@ -397,11 +397,14 @@ namespace cauldron
 
     struct ASManagerInternal::MdlasCache
     {
+        static constexpr uint32_t MaxSignatures = 256;
+
         struct Group
         {
             std::vector<Instance> incoming, previous, relative;
             Instance top{};
             const std::string* signature = nullptr;
+            uint32_t signatureIndex = 0;
             VkDeviceAddress cachedAddress = 0;
         };
         struct Entry
@@ -421,7 +424,8 @@ namespace cauldron
             }
         };
         std::map<const Entity*, Group> groups;
-        std::unordered_set<std::string> signatures;
+        std::unordered_map<std::string, uint32_t> signatures;
+        std::vector<Group*> candidates;
         std::unordered_map<const std::string*, std::unique_ptr<Entry>> entries;
         std::atomic<bool> invalidate{false};
         uint64_t frame = 0;
@@ -432,7 +436,7 @@ namespace cauldron
             const auto found = entries.find(key);
             if (found != entries.end())
                 return found->second->address;
-            if (entries.size() >= 256)
+            if (entries.size() >= MaxSignatures)
                 return 0;
 
             GPUScopedProfileCapture marker(cmdList, L"MDLAS::Build");
@@ -557,8 +561,9 @@ namespace cauldron
             m_ManagedInstances.pop();
         }
 
-        std::vector<MdlasCache::Group*> candidates;
-        std::unordered_map<const std::string*, uint32_t> repeats;
+        auto& candidates = m_Mdlas->candidates;
+        candidates.clear();
+        std::array<uint32_t, MdlasCache::MaxSignatures> repeats{};
         for (auto& pair : m_Mdlas->groups)
         {
             auto& group = pair.second;
@@ -571,7 +576,7 @@ namespace cauldron
                 memcmp(&group.top.transform, &top.transform, sizeof(top.transform)) == 0)
             {
                 if (adaptive)
-                    ++repeats[group.signature];
+                    ++repeats[group.signatureIndex];
                 candidates.push_back(&group);
                 continue;
             }
@@ -610,18 +615,20 @@ namespace cauldron
             auto existing = m_Mdlas->signatures.find(key);
             if (existing == m_Mdlas->signatures.end())
             {
-                if (m_Mdlas->signatures.size() >= 256)
+                if (m_Mdlas->signatures.size() >= MdlasCache::MaxSignatures)
                 {
                     for (const auto& leaf : flat) tlas->AddInstance(leaf);
                     continue;
                 }
-                existing = m_Mdlas->signatures.insert(std::move(key)).first;
+                const auto index = static_cast<uint32_t>(m_Mdlas->signatures.size());
+                existing = m_Mdlas->signatures.emplace(std::move(key), index).first;
             }
-            group.signature = &*existing;
+            group.signature = &existing->first;
+            group.signatureIndex = existing->second;
             group.top = top;
             group.previous = flat;
             if (adaptive)
-                ++repeats[group.signature];
+                ++repeats[group.signatureIndex];
             candidates.push_back(&group);
         }
         uint32_t packed = 0;
@@ -633,7 +640,7 @@ namespace cauldron
             const auto& transform = top.transform.matrix;
             const float dx = transform[0][3] - camera.getX();
             const float dz = transform[2][3] - camera.getZ();
-            const auto repetition = adaptive ? repeats[candidate->signature] : 0;
+            const auto repetition = adaptive ? repeats[candidate->signatureIndex] : 0;
             const bool eligible = native || (repetition >= 4 && candidate->relative.size() >= 3 &&
                                                (repetition >= 32 || dx * dx + dz * dz >= 24.f * 24.f));
             if (eligible && !candidate->cachedAddress)

@@ -80,13 +80,10 @@ float4 SamplePrefilteredCube(float3 reflection, float lod)
 #if RT_LIGHTING
 RaytracingAccelerationStructure LightingTlas : register(RT_TLAS_REGISTER);
 
-float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
+float TraceDirectionalShadow(float3 origin, float3 direction)
 {
-    const float3 direction = normalize(towardLight);
-    if (dot(normal, direction) <= 0.0f)
-        return 1.0f;
     RayDesc ray;
-    ray.Origin = position + normal * 0.008f;
+    ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.002f;
     ray.TMax = 512.0f;
@@ -96,8 +93,41 @@ float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLi
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
 }
 
+float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
+{
+#if RT_SHADOW_RAYS == 0
+    return 1.0f;
+#else
+    const float3 direction = normalize(towardLight);
+    if (dot(normal, direction) <= 0.0f)
+        return 1.0f;
+    const float3 origin = position + normal * 0.008f;
+#if RT_SHADOW_RAYS == 1
+    return TraceDirectionalShadow(origin, direction);
+#else
+    const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
+    const float3 tangent = normalize(cross(axis, direction));
+    const float3 bitangent = cross(direction, tangent);
+    float visibility = 0.0f;
+    [loop]
+    for (uint i = 0; i < RT_SHADOW_RAYS; ++i)
+    {
+        const float radius = 0.012f * sqrt((i + 0.5f) / RT_SHADOW_RAYS);
+        float s, c;
+        sincos(2.39996323f * i, s, c);
+        const float3 sampleDirection = normalize(direction + radius * (c * tangent + s * bitangent));
+        visibility += TraceDirectionalShadow(origin, sampleDirection);
+    }
+    return visibility / RT_SHADOW_RAYS;
+#endif
+#endif
+}
+
 float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize)
 {
+#if RT_REFLECTION_RANGE == 0
+    return 0.0f;
+#else
     const float weight = saturate((smoothness - 0.62f) * 2.6f) * metallic;
     if (weight <= 0.015f)
         return 0.0f;
@@ -106,7 +136,7 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
     ray.Origin = position + normal * 0.008f;
     ray.Direction = reflect(incident, normal);
     ray.TMin = 0.002f;
-    ray.TMax = 160.0f;
+    ray.TMax = RT_REFLECTION_RANGE;
     RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
     query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
     while (query.Proceed()) {}
@@ -128,6 +158,7 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
     if (albedo.a == 0.0f || abs(world.w) < 1e-6f || length(world.xyz / world.w - hit) > 0.4f)
         return 0.0f;
     return albedo.rgb * weight * 0.25f;
+#endif
 }
 #endif
 

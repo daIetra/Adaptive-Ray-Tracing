@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 
-def build_district(directory, grid):
+def build_district(directory, grid, detail=0):
     blob = bytearray()
     document = {
         "asset": {"version": "2.0", "generator": "Cauldron RT district"},
@@ -113,10 +113,18 @@ def build_district(directory, grid):
                         node("Lateral glazing", [side * 4.125, y, bay], "window", [0.25, 2, 2], building)
             if tall:
                 node("Mechanical penthouse", [0, 11, 0], "metal", [4, 2, 4], building)
+            for item in range(detail):
+                offset = 0.75 * item
+                node("Facade fin", [-3 + offset, 4.7, 4.35], "metal", [0.2, 8, 0.45], building)
+                node("Street bollard", [5.4, 0.45, -5 + offset], "concrete", [0.2, 0.9, 0.2], building)
             if (row + column) % 2:
                 tree = node(f"Tree {row} {column}", [x + 5.5, 0, z + 4.5])
                 node("Trunk", [0, 1.5, 0], "bark", [0.5, 3, 0.5], tree)
                 leaf = node("Canopy", [0, 3.5, 0], "plant", [3, 2.75, 3], tree)
+                for branch in range(detail):
+                    angle = branch * 2.39996323
+                    node("Foliage cluster", [1.3 * math.cos(angle), 2.9 + branch * 0.21, 1.3 * math.sin(angle)],
+                         "plant", [1.45, 1.2, 1.45], tree)
                 if column % 2:
                     animate(leaf, "rotation", [
                         scalar for angle in [0, 0.13, 0, -0.13, 0]
@@ -172,12 +180,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--grid", type=int, default=14)
+    parser.add_argument("--detail", type=int, choices=range(9), default=0)
     parser.add_argument("--character", type=Path)
     args = parser.parse_args()
     if not 4 <= args.grid <= 30:
         parser.error("--grid must be in [4, 30]")
     args.output.mkdir(parents=True, exist_ok=True)
-    build_district(args.output, args.grid)
+    build_district(args.output, args.grid, args.detail)
     if args.character:
         unpack_character(args.character, args.output)
 

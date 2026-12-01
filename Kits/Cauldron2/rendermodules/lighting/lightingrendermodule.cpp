@@ -130,6 +130,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     if (m_RayTracedShadows)
     {
         defineList.emplace(L"RT_LIGHTING", L"1");
+        defineList.emplace(L"RT_SHADOW_RAYS", std::to_wstring(std::clamp(initData.value("ShadowRays", 1), 0, 48)));
+        defineList.emplace(L"RT_REFLECTION_RANGE", std::to_wstring(std::clamp(initData.value("ReflectionRange", 160), 0, 512)));
         defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
 #if defined(_VK)
         psoDesc.GetImpl()->m_AllowMdlas = true;
