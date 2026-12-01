@@ -70,6 +70,10 @@ public:
     void Execute(double deltaTime, cauldron::CommandList* pCmdList) override;
 
 private:
+#if defined(_VK)
+    struct VkShadowDenoiser;
+    VkShadowDenoiser* m_pShadowDenoiser = nullptr;
+#endif
     bool m_RayTracedShadows = false;
 
     cauldron::RootSignature*    m_pRootSignature                = nullptr;

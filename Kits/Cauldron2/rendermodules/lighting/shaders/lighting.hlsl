@@ -79,6 +79,26 @@ float4 SamplePrefilteredCube(float3 reflection, float lod)
 
 #if RT_LIGHTING
 RaytracingAccelerationStructure LightingTlas : register(RT_TLAS_REGISTER);
+#if RT_SHADOW_CLASSIFIER
+StructuredBuffer<uint4> ClassifiedTiles : register(RT_TILE_LIST);
+StructuredBuffer<uint> ClassifiedTileCount : register(RT_TILE_COUNT);
+#endif
+#if RT_SHADOW_DENOISER
+Texture2D<float4> DenoisedShadow : register(RT_DENOISED_REGISTER);
+#elif RT_SHADOW_CLASSIFIER
+Texture2D<uint> ClassifiedShadowMask : register(RT_DENOISED_REGISTER);
+float ReadShadowMask(uint2 pixel)
+{
+    const uint lane = (pixel.y & 3u) * 8 + (pixel.x & 7u);
+    return (ClassifiedShadowMask[pixel / uint2(8, 4)] & (1u << lane)) ? 0.0f : 1.0f;
+}
+#endif
+#if RT_SHADOW_DENOISER || RT_SHADOW_CLASSIFIER
+RWTexture2D<uint> ShadowTileMask : register(u1);
+#endif
+#if RT_SHADOW_DENOISER
+RWTexture2D<float> ShadowDepth : register(u2);
+#endif
 
 float TraceDirectionalShadow(float3 origin, float3 direction)
 {
@@ -165,6 +185,83 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
 #define IBL_INDEX b2
 #include "lightingcommon.h"
 Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
+
+#if RT_SHADOW_DENOISER || RT_SHADOW_CLASSIFIER
+groupshared uint OccludedPixels;
+
+[numthreads(8, 4, 1)]
+void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 size = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
+#if RT_SHADOW_CLASSIFIER
+    const uint tileIndex = tile.y * ((size.x + 7) / 8) + tile.x;
+    if (tileIndex >= ClassifiedTileCount[0])
+        return;
+    const uint4 item = ClassifiedTiles[tileIndex];
+    tile.xy = uint2(item.x & 0xffffu, item.x >> 16);
+    pixel.xy = tile.xy * uint2(8, 4) + uint2(lane & 7, lane >> 3);
+    const bool active = (item.y & (1u << lane)) != 0;
+#else
+    const bool active = true;
+#endif
+    if (lane == 0)
+        OccludedPixels = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(pixel.xy < size))
+    {
+        const float depth = DepthTexture[pixel.xy].x;
+#if RT_SHADOW_DENOISER && !RT_SHADOW_CLASSIFIER
+        ShadowDepth[pixel.xy] = depth;
+#endif
+        if (!active)
+            InterlockedOr(OccludedPixels, 1u << lane);
+        else if (BaseColorAlphaTexture[pixel.xy].a > 0.0f)
+        {
+            for (int light = 0; light < LightInfo.LightCount; ++light)
+            {
+                if (LightInfo.LightInfo[light].Type != 0)
+                    continue;
+                const float3 normal = DeCompressNormals(NormalTexture[pixel.xy].xyz);
+                const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
+                if (dot(normal, direction) > 0.0f)
+                {
+                    const float2 uv = (float2(pixel.xy) + 0.5f) / size;
+                    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
+                        float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), depth, 1));
+                    const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
+                    const float3 tangent = normalize(cross(axis, direction));
+                    const float3 bitangent = cross(direction, tangent);
+                    const uint hash = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u);
+                    const float2 samplePoint = frac(float2(hash & 65535u, hash >> 16) / 65536.0f
+                        + float(ShadowSampleFrame % 256u) * float2(0.75487766f, 0.56984029f));
+                    float s, c;
+                    sincos(6.28318531f * samplePoint.x, s, c);
+                    const float3 ray = normalize(direction + 0.012f * sqrt(samplePoint.y) * (c * tangent + s * bitangent));
+                    if (TraceDirectionalShadow(world.xyz / world.w + 0.008f * normal, ray) == 0.0f)
+                        InterlockedOr(OccludedPixels, 1u << lane);
+                }
+                break;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0)
+#if RT_SHADOW_CLASSIFIER
+        ShadowTileMask[tile.xy] &= OccludedPixels;
+#else
+        ShadowTileMask[tile.xy] = OccludedPixels;
+#endif
+}
+#endif
+
+#if RT_SHADOW_DENOISER && RT_SHADOW_CLASSIFIER
+[numthreads(8, 4, 1)]
+void CopyShadowDepthCS(uint3 pixel : SV_DispatchThreadID)
+{
+    if (all(pixel.xy < uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy)))
+        ShadowDepth[pixel.xy] = DepthTexture[pixel.xy].x;
+}
+#endif
 
 
 //--------------------------------------------------------------------------------------

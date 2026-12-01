@@ -28,12 +28,14 @@ struct LightingCBData
 {
     mutable float IBLFactor = 1.0f;
     mutable float SpecularIBLFactor = 1.0f;
+    uint32_t ShadowSampleFrame = 0;
 };
 #else
 cbuffer LightingCBData : register(IBL_INDEX)
 {
     float IBLFactor : packoffset(c0.x);
     float SpecularIBLFactor : packoffset(c0.y);
+    uint ShadowSampleFrame : packoffset(c0.z);
 }
 
 // Calculation of the lighting contribution from an optional Image Based Light source.
@@ -85,8 +87,14 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
         float shadowFactor;
 #if RT_LIGHTING
         if (LightInfo.LightInfo[i].Type == 0)
+#if RT_SHADOW_DENOISER
+            shadowFactor = DenoisedShadow[pixelInfo.pixelCoordinates.xy].x;
+#elif RT_SHADOW_CLASSIFIER
+            shadowFactor = ReadShadowMask(pixelInfo.pixelCoordinates.xy);
+#else
             shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
                                                        LightInfo.LightInfo[i].DirectionRange.xyz);
+#endif
         else
 #endif
         if (pixelInfo.pixelCoordinates.z)

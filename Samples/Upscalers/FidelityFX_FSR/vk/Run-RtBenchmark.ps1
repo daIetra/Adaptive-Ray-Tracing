@@ -4,6 +4,7 @@ param(
     [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
     [ValidateRange(0,48)][int]$ShadowRays = 1,
+    [switch]$ShadowDenoiser, [switch]$ShadowClassifier,
     [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
     [string]$BinaryDir = "$PSScriptRoot/x64/Release"
@@ -11,6 +12,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $BinaryDir).Path
+if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
+    throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
+}
+if (($ShadowDenoiser -or $ShadowClassifier) -and $ShadowRays -ne 1) {
+    throw 'The FidelityFX shadow path traces at most one shadow ray per pixel.'
+}
 $out = New-Item -ItemType Directory -Path $Output
 $config = Join-Path $bin 'configs/fsrapiconfig.json'
 $original = [IO.File]::ReadAllBytes($config)
@@ -24,6 +31,8 @@ $options.Presentation.Vsync = $false
 $options.RenderModuleOverrides.LightingRenderModule = @{
     RayTracedShadows = $true
     ShadowRays = $ShadowRays
+    FidelityFXShadowDenoiser = [bool]$ShadowDenoiser
+    FidelityFXShadowClassifier = [bool]$ShadowClassifier
     ReflectionRange = $ReflectionRange
 }
 $options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
@@ -65,6 +74,12 @@ try {
     }
     if ($data.FrameTimings.Count -ne $Frames -or !$data.FrameTimings[0].gpu_pass_ms.'RT lighting dispatch') {
         throw 'Cauldron did not export the requested ray-query benchmark frames.'
+    }
+    if ($ShadowDenoiser -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX Shadow Denoiser dispatch' } | Select-Object -First 1)) {
+        throw 'FidelityFX denoiser timings are missing.'
+    }
+    if ($ShadowClassifier -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX Shadow Classifier dispatch' } | Select-Object -First 1)) {
+        throw 'FidelityFX classifier timings are missing.'
     }
     if ($data.FrameTimings | Where-Object {
         $_.display_width -ne $Width -or $_.display_height -ne $Height -or
