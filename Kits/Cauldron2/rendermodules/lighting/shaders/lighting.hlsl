@@ -133,15 +133,24 @@ bool TraceScreenReflection(RayDesc ray, uint2 renderSize, out uint2 hitPixel)
     const float3 hit = FFX_SSSR_HierarchicalRaymarch(p, d, true, renderSize, 0, 0, 48, valid, iterations);
     if (!valid || iterations >= 48 || any(hit.xy < 0.0f) || any(hit.xy >= 1.0f))
         return false;
-    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, 0.4f) < 0.9f)
+#if RT_REFLECTION_STRICT
+    const float thickness = 0.16f;
+#else
+    const float thickness = 0.4f;
+#endif
+    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, thickness) < 0.9f)
         return false;
+#if RT_REFLECTION_STRICT
+    if (any(hit.xy < 0.015f) || any(hit.xy > 0.985f))
+        return false;
+#endif
     hitPixel = uint2(hit.xy * renderSize);
     const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
         float4(hit.xy * float2(2.f, -2.f) + float2(-1.f, 1.f), DepthTexture[hitPixel].x, 1));
     const float3 delta = world.xyz / world.w - ray.Origin;
     const float alongRay = dot(delta, ray.Direction);
     return alongRay > ray.TMin && alongRay < ray.TMax &&
-           length(delta - alongRay * ray.Direction) <= 0.4f &&
+           length(delta - alongRay * ray.Direction) <= thickness &&
            BaseColorAlphaTexture[hitPixel].a > 0.0f;
 }
 #endif
@@ -280,6 +289,13 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
 #define IBL_INDEX b2
 #include "lightingcommon.h"
 Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
+
+#if RT_REFLECTION_WORLD
+#include "reflection_world.h"
+#endif
+#if RT_REFLECTION_QUEUES
+#include "reflection_queues.h"
+#endif
 
 #if RT_SHADOW_SURVEY
 RWStructuredBuffer<uint> ShadowRaySurvey : register(u4);
@@ -508,9 +524,20 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
 
     float3 lightingColor = PBRLighting(pixelInfo, ShadowMapTextures); // Do the lighting
 #if RT_LIGHTING
+#if RT_REFLECTION_QUEUES
+    lightingColor += CompositeQueuedReflection(dtID.xy, pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+        pixelInfo.pixelBaseColorAlpha.rgb, sqrt(pixelInfo.pixelAoRoughnessMetallic.g), pixelInfo.pixelAoRoughnessMetallic.b);
+    lightingColor = max(0.0f, lightingColor);
+#elif RT_REFLECTION_WORLD
+    lightingColor += ShadeWorldReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+        pixelInfo.pixelBaseColorAlpha.rgb, sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
+        pixelInfo.pixelAoRoughnessMetallic.b, renderSize, dtID.xy);
+    lightingColor = max(0.0f, lightingColor);
+#else
     lightingColor += VisibleRayReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
                                            1.0f - sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
                                            pixelInfo.pixelAoRoughnessMetallic.b, renderSize, dtID.xy);
+#endif
 #endif
 
     ColorTarget[dtID.xy] = float4(lightingColor, 1.f);

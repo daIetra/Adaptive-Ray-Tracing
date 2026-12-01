@@ -32,8 +32,14 @@ try {
     $env:CL = "$prior /I`"$vk`" /I`"$generated`""
     $sln = Join-Path $PSScriptRoot 'FidelityFX_FSR_2022.sln'
     $flags = @('/m:4','/nologo','/v:minimal','/p:Configuration=Release','/p:Platform=x64',
-        "/p:PlatformToolset=$Toolset", "/p:VCToolsVersion=$VCToolsVersion", "/p:OutDir=$relative\")
-    & $MsBuild $sln @flags *> $log
+        "/p:PlatformToolset=$Toolset", "/p:VCToolsVersion=$VCToolsVersion")
+    # The sample links the framework library from the configuration directory even when staging elsewhere.
+    & $MsBuild $sln /t:Cauldron @flags /p:RunPostBuildEvent=Never *> $log
+    if ($LASTEXITCODE) {
+        Get-Content -LiteralPath $log -Tail 16 | Write-Host
+        throw "Cauldron framework build failed. See $log"
+    }
+    & $MsBuild $sln @flags "/p:OutDir=$relative\" *>> $log
     if ($LASTEXITCODE) {
         Get-Content -LiteralPath $log -Tail 16 | Write-Host
         throw "MSBuild failed. See $log"

@@ -544,7 +544,7 @@ namespace cauldron
             ASInstance& asInstance = m_ManagedInstances.front();
 
             const BLAS* activeBlas = asInstance.Mesh->HasAnimatedBlas() ? asInstance.AnimatedBlas : asInstance.Mesh->GetStaticBlas();
-            const uint32_t id = asInstance.Mesh->GetMeshIndex();
+            const uint32_t id = asInstance.Mesh->GetRayHitMeshIndex();
             if (asInstance.AnimatedBlas)
                 tlas->RequireRebuild();
             if (activeBlas && activeBlas->GetBuffer())

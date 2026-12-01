@@ -75,6 +75,10 @@ private:
     VkShadowDenoiser* m_pShadowDenoiser = nullptr;
     struct VkReflectionHierarchy;
     VkReflectionHierarchy* m_pReflectionHierarchy = nullptr;
+    struct VkReflectionMaterials;
+    VkReflectionMaterials* m_pReflectionMaterials = nullptr;
+    struct VkReflectionQueues;
+    VkReflectionQueues* m_pReflectionQueues = nullptr;
     struct VkShadowSurvey;
     VkShadowSurvey* m_pShadowSurvey = nullptr;
 #endif

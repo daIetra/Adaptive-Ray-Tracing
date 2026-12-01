@@ -208,6 +208,9 @@ namespace cauldron
          */
         const uint32_t GetMeshIndex() const { return m_Index; }
 
+        void SetReflectionMeshIndex(uint32_t index) { m_ReflectionMeshIndex = index; }
+        uint32_t GetRayHitMeshIndex() const { return m_ReflectionMeshIndex ? m_ReflectionMeshIndex : m_Index; }
+
         void setAnimatedBlas(bool animatedBlas) { m_bAnimatedBLAS = animatedBlas; }
         const bool HasAnimatedBlas() const { return m_bAnimatedBLAS; }
 
@@ -219,6 +222,7 @@ namespace cauldron
 
         BLAS*                   m_pBlas;
         uint32_t                m_Index;
+        uint32_t                m_ReflectionMeshIndex = 0;
         std::wstring            m_Name;
         bool                    m_bAnimatedBLAS = false;
         std::vector<Surface*>   m_Surfaces;

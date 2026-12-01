@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 
-def build_district(directory, grid, detail=0, additional_lights=0):
+def build_district(directory, grid, detail=0, additional_lights=0, reflections=False):
     blob = bytearray()
     document = {
         "asset": {"version": "2.0", "generator": "Cauldron RT district"},
@@ -62,12 +62,19 @@ def build_district(directory, grid, detail=0, additional_lights=0):
         "paint": ([0.66, 0.12, 0.055], 0.22, 0.55),
         "markings": ([0.7, 0.69, 0.56], 0.78, 0.0),
     }
+    if reflections:
+        palette.update(road=([0.105, 0.125, 0.15], 0.21, 0.20),
+                       puddle=([0.52, 0.62, 0.70], 0.06, 0.35),
+                       chrome=([0.75, 0.79, 0.84], 0.10, 0.94),
+                       neon=([0.60, 0.07, 0.20], 0.48, 0.0))
     meshes = {}
     for label, (color, roughness, metallic) in palette.items():
         material = len(document["materials"])
         document["materials"].append({"name": label, "pbrMetallicRoughness": {
             "baseColorFactor": [*color, 1], "roughnessFactor": roughness, "metallicFactor": metallic
         }})
+        if label == "neon":
+            document["materials"][-1]["emissiveFactor"] = [0.95, 0.06, 0.32]
         meshes[label] = len(document["meshes"])
         document["meshes"].append({"name": label, "primitives": [{
             "attributes": attributes, "indices": index, "material": material
@@ -96,6 +103,15 @@ def build_district(directory, grid, detail=0, additional_lights=0):
 
     span = 16 * grid
     node("District ground", [0, -0.5, 0], "road", [span + 32, 1, span + 32])
+    if reflections:
+        for lane in (-1, 0, 1):
+            for step in range(8):
+                node("Wet road patch", [8 + lane * 3, 0.008, 30 - step * 6], "puddle", [1.7, 0.008, 4])
+        node("Chrome billboard reflector", [8, 3.2, 20], "chrome", [5, 4, 0.16])
+        node("Off-camera neon billboard", [8, 8, 48], "neon", [5, 4, 0.25])
+        for step in range(10):
+            node("Facade luminous strip", [3 + (step % 2) * 10, 2.8, 25 - step * 7],
+                 "neon", [0.14, 1.8, 1.1])
     for row in range(grid):
         z = (row - grid // 2) * 16
         for column in range(grid):
@@ -192,12 +208,13 @@ def main():
     parser.add_argument("--grid", type=int, default=14)
     parser.add_argument("--detail", type=int, choices=range(9), default=0)
     parser.add_argument("--additional-lights", type=int, choices=range(3), default=0)
+    parser.add_argument("--reflection-stress", action="store_true")
     parser.add_argument("--character", type=Path)
     args = parser.parse_args()
     if not 4 <= args.grid <= 30:
         parser.error("--grid must be in [4, 30]")
     args.output.mkdir(parents=True, exist_ok=True)
-    build_district(args.output, args.grid, args.detail, args.additional_lights)
+    build_district(args.output, args.grid, args.detail, args.additional_lights, args.reflection_stress)
     if args.character:
         unpack_character(args.character, args.output)
 

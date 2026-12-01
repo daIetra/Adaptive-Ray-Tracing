@@ -55,6 +55,10 @@ constexpr uint32_t g_NumThreadX = 8;
 constexpr uint32_t g_NumThreadY = 8;
 
 #if defined(_VK)
+#include "reflectionmaterials_vk.h"
+#include "reflectionfilter_vk.h"
+#include "reflectionqueues_vk.h"
+
 struct LightingRenderModule::VkShadowSurvey
 {
     static constexpr VkDeviceSize bytes = 2 * sizeof(uint32_t);
@@ -615,7 +619,27 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     m_pAoRoughnessMetallicTexture = GetFramework()->GetRenderTexture(L"GBufferAoRoughnessMetallicRT");
     m_pDepthTexture = GetFramework()->GetRenderTexture(L"GBufferDepth");
 #if defined(_VK)
-    if (m_RayTracedShadows && initData.value("FidelityFXHybridReflections", false))
+    const auto reflectionMode = initData.value("FidelityFXReflectionMode", std::string("legacy"));
+    const bool reflectionFused = reflectionMode == "fused" || reflectionMode == "selective";
+    const bool reflectionTiles2D = reflectionMode == "filtered-2d" || reflectionMode == "filtered-guarded";
+    const bool reflectionFiltered = reflectionMode == "filtered" || reflectionTiles2D;
+    const bool reflectionHybrid = reflectionMode == "hybrid" || reflectionMode == "queued" ||
+        reflectionMode == "guarded" || reflectionFiltered || reflectionFused;
+    const bool reflectionQueued = reflectionMode == "queued-direct" || reflectionMode == "queued" ||
+        reflectionMode == "guarded" || reflectionFiltered || reflectionFused;
+    const auto reflectionSamples = std::clamp(initData.value("FidelityFXReflectionSamples", 1), 1, 32);
+    if (m_RayTracedShadows && initData.value("ReflectionRange", 160) > 0 && reflectionMode != "legacy")
+        m_pReflectionMaterials = new VkReflectionMaterials;
+    if (m_pReflectionMaterials && reflectionQueued)
+    {
+        m_pReflectionQueues = new VkReflectionQueues(reflectionHybrid, reflectionFused, reflectionSamples,
+            GetConfig()->EnableBenchmark ? initData.value("FidelityFXReflectionSurveyFrame", 0u) : 0u);
+        if (reflectionFiltered)
+            m_pReflectionQueues->filter = std::make_unique<VkReflectionFilter>(
+                StringToWString(initData.value("FidelityFXReflectionDenoiserBridge", std::string{})),
+                m_pDepthTexture, m_pNormalTexture, reflectionTiles2D);
+    }
+    if (m_RayTracedShadows && (initData.value("FidelityFXHybridReflections", false) || reflectionHybrid))
         m_pReflectionHierarchy = new VkReflectionHierarchy(m_pDepthTexture);
 #endif
 
@@ -640,6 +664,19 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         signatureDesc.AddBufferUAVSet(4, ShaderBindStage::Compute, 1);
     if (m_pReflectionHierarchy)
         signatureDesc.AddTextureSRVSet(11 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+    if (m_pReflectionMaterials)
+    {
+        signatureDesc.AddBufferSRVSet(VkReflectionMaterials::meshSlot, ShaderBindStage::Compute, 1);
+        signatureDesc.AddBufferSRVSet(VkReflectionMaterials::surfaceSlot, ShaderBindStage::Compute, 1);
+        signatureDesc.AddTextureSRVSet(VkReflectionMaterials::textureSlot, ShaderBindStage::Compute, VkReflectionMaterials::textureCapacity);
+        SamplerDesc materialSampler;
+        materialSampler.Filter = FilterFunc::MinMagMipLinear;
+        materialSampler.AddressU = AddressMode::Wrap;
+        materialSampler.AddressV = AddressMode::Wrap;
+        signatureDesc.AddStaticSamplers(5, ShaderBindStage::Compute, 1, &materialSampler);
+    }
+    if (m_pReflectionQueues)
+        m_pReflectionQueues->AddBindings(signatureDesc);
     if (m_pShadowDenoiser)
     {
         signatureDesc.AddTextureSRVSet(8 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
@@ -739,6 +776,31 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
 #if defined(_VK)
         psoDesc.GetImpl()->m_AllowMdlas = true;
+        if (m_pReflectionMaterials)
+        {
+            defineList.emplace(L"RT_REFLECTION_WORLD", L"1");
+            defineList.emplace(L"RT_REFLECTION_SAMPLES", std::to_wstring(reflectionSamples));
+            defineList.emplace(L"RT_REFLECTION_MESH_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::meshSlot));
+            defineList.emplace(L"RT_REFLECTION_SURFACE_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::surfaceSlot));
+            defineList.emplace(L"RT_REFLECTION_TEXTURE_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::textureSlot));
+        }
+        if (m_pReflectionQueues)
+        {
+            defineList.emplace(L"RT_REFLECTION_QUEUES", L"1");
+            defineList.emplace(L"RT_REFLECTION_RESULT_SLOT", L"t" + std::to_wstring(VkReflectionQueues::resultSlot));
+            if (m_pReflectionQueues->surveyFrame) defineList.emplace(L"RT_REFLECTION_SURVEY", L"1");
+            if (reflectionMode == "guarded" || reflectionMode == "filtered-guarded" || reflectionMode == "selective")
+                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
+            if (reflectionMode == "selective") defineList.emplace(L"RT_REFLECTION_SELECTIVE", L"1");
+            if (m_pReflectionQueues->filter)
+            {
+                defineList.emplace(L"RT_REFLECTION_DENOISE", L"1");
+                defineList.emplace(L"RT_REFLECTION_TILE_HEADER", m_pReflectionQueues->filter->tiles2D ? L"1" : L"0");
+            }
+            if (reflectionFused) defineList.emplace(L"RT_REFLECTION_FUSED", L"1");
+            if (initData.value("FidelityFXReflectionAnimateSamples", false))
+                defineList.emplace(L"RT_REFLECTION_ANIMATED_SAMPLES", L"1");
+        }
         if (m_pShadowSurvey)
             defineList.emplace(L"RT_SHADOW_SURVEY", L"1");
         if (m_pReflectionHierarchy)
@@ -829,7 +891,14 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         m_RayTracedShadows ? ShaderModel::SM6_5 : ShaderModel::SM6_0, &defineList);
     psoDesc.AddShaderDesc(computeDesc);
 
+#if defined(_VK)
+    std::vector<const wchar_t*> reflectionShaderOptions{L"-enable-16bit-types"};
+    m_pPipelineObj = PipelineObject::CreatePipelineObject(L"LightingRenderModule_PipelineObj", psoDesc,
+        m_pReflectionMaterials ? &reflectionShaderOptions : nullptr);
+    if (m_pReflectionQueues) m_pReflectionQueues->Build(defineList, m_pRootSignature);
+#else
     m_pPipelineObj = PipelineObject::CreatePipelineObject(L"LightingRenderModule_PipelineObj", psoDesc);
+#endif
 
 
     // Create parameter set to bind constant buffer and texture
@@ -851,6 +920,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         m_pParameters->SetBufferUAV(m_pShadowSurvey->counters, 4);
     if (m_pReflectionHierarchy)
         m_pParameters->SetTextureSRV(m_pReflectionHierarchy->texture, ViewDimension::Texture2D, 11 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+    if (m_pReflectionQueues) m_pReflectionQueues->Bind(m_pParameters);
     if (m_pShadowDenoiser)
     {
         m_pParameters->SetTextureSRV(denoise || custom ? m_pShadowDenoiser->output : m_pShadowDenoiser->hitMask,
@@ -914,6 +984,8 @@ LightingRenderModule::~LightingRenderModule()
 #if defined(_VK)
     delete m_pShadowSurvey;
     delete m_pReflectionHierarchy;
+    delete m_pReflectionQueues;
+    delete m_pReflectionMaterials;
     delete m_pShadowDenoiser;
 #endif
     delete m_pRootSignature;
@@ -1037,6 +1109,10 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
 #if defined(_VK)
     if (m_pReflectionHierarchy)
         m_pReflectionHierarchy->Execute(pCmdList, dispatchWidth, dispatchHeight);
+    if (m_pReflectionMaterials)
+        m_pReflectionMaterials->Prepare(pCmdList, m_pParameters, m_pDiffuseTexture);
+    if (m_pReflectionQueues)
+        m_pReflectionQueues->Execute(pCmdList, m_pParameters, dispatchWidth, dispatchHeight);
     if (m_pShadowDenoiser)
         m_pShadowDenoiser->Execute(pCmdList, m_pParameters, m_pNormalTexture, m_pDepthTexture, dispatchWidth, dispatchHeight);
     if (m_pShadowSurvey)

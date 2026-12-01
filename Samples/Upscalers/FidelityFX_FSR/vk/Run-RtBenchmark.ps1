@@ -14,6 +14,11 @@ param(
     [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
     [switch]$RawShadowMask, [switch]$ShadowCenterRay,
     [switch]$HybridReflections,
+    [ValidateSet('legacy','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective')][string]$ReflectionMode = 'legacy',
+    [ValidateRange(1,32)][int]$ReflectionSamples = 1,
+    [ValidateRange(0,10000)][int]$ReflectionSurveyFrame = 0,
+    [string]$ReflectionDenoiserBridge,
+    [switch]$ReflectionAnimateSamples,
     [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
@@ -53,8 +58,17 @@ if ($ShadowSurveyFrame -and $CustomShadowDenoiser -ne 'off' -and $ShadowRays -gt
 if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
     throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
 }
-if ($HybridReflections -and ($Fsr -or $FsrNativeAA -or $ReflectionRange -eq 0 -or $Width -lt 64 -or $Height -lt 64)) {
+if (($HybridReflections -or $ReflectionMode -ne 'legacy') -and ($Fsr -or $FsrNativeAA -or $ReflectionRange -eq 0 -or $Width -lt 64 -or $Height -lt 64)) {
     throw 'The experimental hybrid reflections require native resolution and enabled reflections.'
+}
+if ($ReflectionMode -in 'queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective' -and $ReflectionSamples -ne 1) {
+    throw 'The queued hybrid path currently supports one sample per pixel.'
+}
+if ($ReflectionSurveyFrame -and ($ReflectionMode -notin 'queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective' -or
+    !$Motion -or $ReflectionSurveyFrame -gt $Frames)) { throw 'Reflection surveys require an eligible queued benchmark frame.' }
+if ($ReflectionMode -like 'filtered*') {
+    if (!$ReflectionDenoiserBridge) { throw 'Provide the Vulkan Reflection Denoiser bridge DLL.' }
+    $ReflectionDenoiserBridge = (Resolve-Path -LiteralPath $ReflectionDenoiserBridge).Path
 }
 $out = New-Item -ItemType Directory -Path $Output
 $config = Join-Path $bin 'configs/fsrapiconfig.json'
@@ -87,6 +101,19 @@ if ($ShadowSurveyFrame) {
 }
 if ($SecondaryShadowRays -ge 0) {
     $options.RenderModuleOverrides.LightingRenderModule.SecondaryShadowRays = $SecondaryShadowRays
+}
+if ($ReflectionMode -ne 'legacy') {
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXReflectionMode = $ReflectionMode
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXReflectionSamples = $ReflectionSamples
+    if ($ReflectionAnimateSamples) {
+        $options.RenderModuleOverrides.LightingRenderModule.FidelityFXReflectionAnimateSamples = $true
+    }
+    if ($ReflectionSurveyFrame) {
+        $options.RenderModuleOverrides.LightingRenderModule.FidelityFXReflectionSurveyFrame = $ReflectionSurveyFrame
+    }
+    if ($ReflectionMode -like 'filtered*') {
+        $options.RenderModuleOverrides.LightingRenderModule.FidelityFXReflectionDenoiserBridge = $ReflectionDenoiserBridge
+    }
 }
 if ($CustomShadowDenoiser -ne 'off') {
     $options.RenderModuleOverrides.LightingRenderModule.FidelityFXCustomShadowDenoiser = @('off','raw','spatial','refine','temporal').IndexOf($CustomShadowDenoiser)
@@ -146,8 +173,15 @@ try {
     if ($ShadowClassifier -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX Shadow Classifier dispatch' } | Select-Object -First 1)) {
         throw 'FidelityFX classifier timings are missing.'
     }
-    if ($HybridReflections -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX reflection depth hierarchy' } | Select-Object -First 1)) {
+    if (($HybridReflections -or $ReflectionMode -in 'hybrid','queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective') -and
+        ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX reflection depth hierarchy' } | Select-Object -First 1)) {
         throw 'FidelityFX reflection hierarchy timings are missing.'
+    }
+    if ($ReflectionMode -ne 'legacy' -and !(Select-String -LiteralPath "$bin/Cauldron.log" -SimpleMatch 'HSR geometry table:' -Quiet)) {
+        throw 'The renderer did not initialize the reflection geometry table.'
+    }
+    if ($ReflectionMode -like 'filtered*' -and !$data.FrameTimings[0].gpu_pass_ms.'HSR AMD Reflection Denoiser') {
+        throw 'AMD Reflection Denoiser timing is missing.'
     }
     if ($data.FrameTimings | Where-Object {
         $_.display_width -ne $Width -or $_.display_height -ne $Height -or
