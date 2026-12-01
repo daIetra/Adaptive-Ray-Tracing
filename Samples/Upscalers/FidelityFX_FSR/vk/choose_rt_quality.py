@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from summarize_rt_results import load_run, performance
+from summarize_rt_results import PASS_LABELS, load_run, performance
 
 
 def read_candidate(folder):
@@ -14,12 +14,16 @@ def read_candidate(folder):
     data = load_run(folder)
     if data["DisplayResolution"] != [3840, 2160] or data["RenderResolution"] != [3840, 2160]:
         raise ValueError(f"{folder} is not a native 4K run")
+    if any(PASS_LABELS["fsr"] in frame["gpu_pass_ms"] for frame in data["FrameTimings"]):
+        raise ValueError(f"{folder} used FSR")
     return {
         "run": folder.name,
         "layout": options["RayTracingLayout"],
         "shadow_rays": lighting["ShadowRays"],
         "reflection_range": lighting["ReflectionRange"],
         "scene": options["Content"]["Scenes"],
+        "camera": options["Content"]["Camera"],
+        "fixed_delta": options["BenchmarkFixedDelta"],
         **performance(data["FrameTimings"]),
     }
 
@@ -39,8 +43,9 @@ def main():
     limit = (1 + args.margin) * baseline["gpu_span_median_ms"]
     winners = {}
     for candidate in candidates:
-        if any(candidate[key] != baseline[key] for key in ("scene", "reflection_range")):
-            parser.error(f"{candidate['run']} changes the scene or reflection distance")
+        for key in ("scene", "camera", "reflection_range", "fixed_delta", "frames"):
+            if candidate[key] != baseline[key]:
+                parser.error(f"{candidate['run']} changes {key} relative to the reference")
         kind = candidate["layout"]
         score = (candidate["shadow_rays"], -candidate["gpu_span_median_ms"])
         if candidate["gpu_span_median_ms"] <= limit and (kind not in winners or score > winners[kind][0]):
