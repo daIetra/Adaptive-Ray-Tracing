@@ -1,0 +1,9 @@
+# Reprise Cauldron 2 Vulkan
+
+- Base de rendu `d9429e0`. Base du Classifier `a30f337`. La phase workflow ajoute exclusivement des outils et de la documentation. Aucun changement de pilote.
+- RX 9070, Adrenalin expérimental 26.20.25.01 LLPC, Vulkan 3840 × 2160 native. FG, upscaling, VSync et réflexions désactivés pour les études d’ombres.
+- **Classifier seul**. Huit taps, garde de tuiles 2 et 40 rayons. Gain GPU de 2,55 à 3,59 ms sur deux séries de 600 trames. Écart RGB au plus 0,07804 % sur les captures denses vérifiées. Les quatre taps échouent à la capture de durée 240. À faible budget, l’intérêt dépend du coût réel.
+- **Raffinement seul**. R32, 16 rayons initiaux, voisinage de deux pixels. Gain GPU de 2,09 à 3,66 ms sur deux séries de 600 trames. Écart de 0,04222 % sur leurs captures. Les surfaces incertaines complètent le budget à 40 rayons.
+- **Combiné**. Classifier huit taps, 16 rayons initiaux, voisinage trois et recontrôle des contradictions du masque. Gain GPU de 4,30 à 4,69 ms face au direct sur deux séries de 600 trames. Écart de 0,06278 % sur la capture longue. Les autres directionnelles restent à 40 rayons. Gain également observé en MDLAS et hybride.
+- **Écartés**. Denoiser AMD à un rayon, filtres spatial et temporel mono-rayon, raffinement huit rayons sur la capture de durée 240. L’intermédiaire R16 est visuellement identique sur un contrôle et reste expérimental faute de gain isolé. Une branche de budget dynamique a causé deux sorties en erreur à la fermeture. Elle a été retirée et les mesures correspondantes sont exclues.
+- **Prochaine action**. Lire la demande active et choisir le premier test discriminant. Démarrer par le [runbook](../../.agents/skills/cauldron-vulkan-benchmarks/references/runbook.md). Les captures et bundles précédents se trouvent dans `outputs/cauldron-shadow-classifier` et `outputs/cauldron-shadow-denoiser`, au-dessus du répertoire `work`.

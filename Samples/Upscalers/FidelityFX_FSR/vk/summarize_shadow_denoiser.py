@@ -81,16 +81,20 @@ def stats(data):
     return result
 
 
-def compare(reference, candidate):
-    ref, test = load_run(reference), load_run(candidate)
-    if run_key(reference, ref) != run_key(candidate, test):
-        raise ValueError(f"Unmatched capture pair: {reference}, {candidate}")
+def image_quality(reference, candidate):
     baseline, output = image_path(reference), image_path(candidate)
     quality = compare_images(baseline, output)
     quality.update(luminance_metrics(baseline, output))
     quality["passes_rgb_gate"] = quality["pixels_gt2_fraction"] <= 0.001
+    return quality
+
+
+def compare(reference, candidate):
+    ref, test = load_run(reference), load_run(candidate)
+    if run_key(reference, ref) != run_key(candidate, test):
+        raise ValueError(f"Unmatched capture pair: {reference}, {candidate}")
     return {
-        "reference": str(reference), "candidate": str(candidate), "quality": quality,
+        "reference": str(reference), "candidate": str(candidate), "quality": image_quality(reference, candidate),
         "reference_performance": stats(ref), "candidate_performance": stats(test),
     }
 

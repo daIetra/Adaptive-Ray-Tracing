@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$VariantDir,
     [Parameter(Mandatory)][string[]]$Scene,
     [ValidateSet('kernels','budgets','layouts')][string]$Study = 'kernels',
-    [string[]]$Variants = @('stock','early-exit','eight-taps','native-wave'),
+    [ValidatePattern('^[a-z][a-z0-9-]*$')][string[]]$Variants = @('stock','early-exit','eight-taps','native-wave'),
     [ValidateSet('classic','adaptive','native')][string[]]$Layouts = @('classic','adaptive','native'),
     [ValidateRange(32,10000)][int]$Frames = 120,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
@@ -12,14 +12,16 @@ param(
     [ValidateRange(0,2)][int]$TileGuard = 0,
     [ValidateRange(0,512)][int]$DynamicBufferPoolMiB = 0,
     [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
-    [switch]$NoCapture, [switch]$SkipDirect, [switch]$Reverse
+    [switch]$NoCapture, [switch]$SkipDirect, [switch]$Reverse,
+    [switch]$Resume, [switch]$Compact,
+    [ValidateRange(0,2)][int]$RetryCount = 0,
+    [string[]]$CacheInput
 )
 
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $BinaryDir).Path
 $variantsPath = (Resolve-Path -LiteralPath $VariantDir).Path
-$dll = Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'
-$original = [IO.File]::ReadAllBytes($dll)
+. "$PSScriptRoot/CauldronStudy.ps1"
 $null = New-Item -ItemType Directory -Force -Path $Output
 $common = @{
     Width = 3840
@@ -63,12 +65,15 @@ $cases = @(switch ($Study) {
 })
 if ($Reverse) { [Array]::Reverse($cases) }
 
+$runtime = Open-CauldronStudy $bin
 try {
+    $inputKey = if ($Resume) { Get-CauldronInputs $runtime $Scene @('classifier', [bool]$Reverse, $cases.name, [bool]$SkipDirect) $CacheInput }
+    $hashes = @{}
     foreach ($case in $cases) {
         if ($SkipDirect -and !$case.variant) { continue }
         $builtVariant = if ($case.variant) { $case.variant } else { 'stock' }
         $variantDll = Join-Path $variantsPath "$builtVariant.dll"
-        [IO.File]::WriteAllBytes($dll, [IO.File]::ReadAllBytes($variantDll))
+        if (!$hashes.ContainsKey($builtVariant)) { $hashes[$builtVariant] = (Get-FileHash -LiteralPath $variantDll).Hash }
         $directory = Join-Path $Output $case.name
         $arguments = @{
             Output = $directory
@@ -79,12 +84,9 @@ try {
             ShadowClassifierInline = [bool]$case.inline
             ShadowClassifierGuard = if ($case.inline) { $TileGuard } else { 0 }
         }
-        $case.name
-        & "$PSScriptRoot/Run-RtBenchmark.ps1" @arguments @common
-        Get-FileHash -LiteralPath $variantDll -Algorithm SHA256 |
-            Select-Object Algorithm, Hash | ConvertTo-Json |
-            Set-Content -LiteralPath (Join-Path $directory 'classifier-binary.json') -Encoding utf8
+        $tag = @{ name = 'classifier-binary.json'; data = @{ Algorithm = 'SHA256'; Hash = $hashes[$builtVariant] } }
+        Invoke-CauldronCase $runtime $common $arguments $variantDll $hashes[$builtVariant] $tag $inputKey $RetryCount $Compact
     }
 } finally {
-    [IO.File]::WriteAllBytes($dll, $original)
+    Close-CauldronStudy $runtime
 }

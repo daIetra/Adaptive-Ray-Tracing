@@ -12,15 +12,18 @@ param(
     [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
     [ValidateRange(0,10000)][int]$ShadowHistoryResetFrame = 0,
     [ValidateRange(1,3)][int]$ShadowRefineRadius = 1,
+    [ValidateRange(0,3)][int]$CombinedRefineRadius = 0,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
     [ValidateRange(75,512)][int]$DynamicBufferPoolMiB = 192,
-    [switch]$NoCapture, [switch]$Reverse, [switch]$ShadowCompactVisibility, [switch]$ShadowRecheckClassified
+    [switch]$NoCapture, [switch]$Reverse, [switch]$ShadowCompactVisibility, [switch]$ShadowRecheckClassified,
+    [switch]$Resume, [switch]$Compact,
+    [ValidateRange(0,2)][int]$RetryCount = 0,
+    [string[]]$CacheInput
 )
 
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $BinaryDir).Path
-$dll = Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'
-$original = [IO.File]::ReadAllBytes($dll)
+. "$PSScriptRoot/CauldronStudy.ps1"
 $bridges = @{
     amd = (Resolve-Path -LiteralPath $ProfiledBridge).Path
     classifier = (Resolve-Path -LiteralPath $ClassifierBridge).Path
@@ -34,7 +37,6 @@ $common = @{
     Height = 2160
     Frames = $Frames
     ShadowSurveyFrame = $ShadowSurveyFrame
-    ShadowRefineRadius = $ShadowRefineRadius
     Scene = $Scene
     Camera = 'DistrictCamera'
     Motion = $true
@@ -60,12 +62,13 @@ $cases = @(foreach ($layout in $Layouts) {
 })
 if ($Reverse) { [Array]::Reverse($cases) }
 $null = New-Item -ItemType Directory -Force -Path $Output
+$runtime = Open-CauldronStudy $bin
 try {
+    $inputKey = if ($Resume) { Get-CauldronInputs $runtime $Scene @('denoiser', [bool]$Reverse, $Modes, $Layouts, $Budgets) $CacheInput }
     foreach ($case in $cases) {
         $mode = $case.mode
         $classified = $mode -in 'classifier','combined'
         $bridge = if ($classified) { 'classifier' } else { 'amd' }
-        Copy-Item -LiteralPath $bridges[$bridge] -Destination $dll -Force
         $modeLabel = if ($mode -eq 'combined') { 'refine' } elseif ($mode -in 'raw','spatial','refine','temporal') { $mode } else { 'off' }
         $name = "$($case.layout)-$mode-$($case.budget)"
         $directory = Join-Path $Output $name
@@ -79,15 +82,14 @@ try {
             ShadowClassifier = $classified
             ShadowClassifierInline = $classified
             ShadowClassifierGuard = if ($classified) { 2 } else { 0 }
+            ShadowRefineRadius = if ($mode -eq 'combined' -and $CombinedRefineRadius) { $CombinedRefineRadius } else { $ShadowRefineRadius }
             ShadowHistoryResetFrame = if ($mode -eq 'temporal') { $ShadowHistoryResetFrame } else { 0 }
             ShadowCompactVisibility = $ShadowCompactVisibility -and $modeLabel -eq 'refine'
             ShadowRecheckClassified = $ShadowRecheckClassified -and $mode -eq 'combined'
         }
-        $name
-        & "$PSScriptRoot/Run-RtBenchmark.ps1" @common @settings
-        @{ SHA256 = $hashes[$bridge]; File = [IO.Path]::GetFileName($bridges[$bridge]) } | ConvertTo-Json |
-            Set-Content -LiteralPath (Join-Path $directory 'bridge.json') -Encoding utf8
+        $tag = @{ name = 'bridge.json'; data = @{ SHA256 = $hashes[$bridge]; File = [IO.Path]::GetFileName($bridges[$bridge]) } }
+        Invoke-CauldronCase $runtime $common $settings $bridges[$bridge] $hashes[$bridge] $tag $inputKey $RetryCount $Compact
     }
 } finally {
-    [IO.File]::WriteAllBytes($dll, $original)
+    Close-CauldronStudy $runtime
 }

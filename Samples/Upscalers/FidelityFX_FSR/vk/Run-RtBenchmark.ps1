@@ -118,6 +118,7 @@ $settings = $setup | ConvertTo-Json -Depth 40
 $settings | Set-Content (Join-Path $out 'settings.json') -Encoding utf8
 $previousLayerFilter = $env:VK_LOADER_LAYERS_DISABLE
 $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+$p = $null
 try {
     $settings | Set-Content -LiteralPath $config -Encoding utf8
     $arguments = "-resolution $Width $Height -benchmark duration=$Frames path=`"$($out.FullName)`" json"
@@ -162,6 +163,10 @@ try {
     }
     $data | Select-Object GPU,DriverVersion,DisplayResolution,RenderResolution,AvgFPS | ConvertTo-Json -Compress
 } finally {
+    if ($p -and !$p.HasExited) {
+        Stop-Process -InputObject $p -ErrorAction SilentlyContinue
+        $p.WaitForExit()
+    }
     $env:VK_LOADER_LAYERS_DISABLE = $previousLayerFilter
     [IO.File]::WriteAllBytes($config, $original)
     if (Test-Path -LiteralPath "$bin/Cauldron.log") { Copy-Item -LiteralPath "$bin/Cauldron.log" -Destination $out.FullName }
