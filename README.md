@@ -2,7 +2,7 @@
 
 Experimental research project focused on improving real-time ray tracing efficiency through adaptive acceleration structures, shadow sampling and hybrid reflections.
 
-**Status: early research prototype — source available on the development branch.** Results below are reported by the project author, not independently reproduced.
+**Status: early research prototype — source available on the main branch.** Results below are reported by the project author, not independently reproduced.
 
 ## Experimental results
 
@@ -48,7 +48,7 @@ Built on AMD FidelityFX SDK 2.4.0 and Cauldron 2. Upstream components retain the
 
 ## Source and documentation
 
-- [Development branch — source code](https://github.com/daletra-devs/Adaptive-Ray-Tracing/tree/rx9070-native-lighting)
+- [Source code — main branch](https://github.com/daIetra/Adaptive-Ray-Tracing/tree/main)
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Roadmap](docs/ROADMAP.md)
-- [Known issues](https://github.com/daletra-devs/Adaptive-Ray-Tracing/issues)
+- [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
