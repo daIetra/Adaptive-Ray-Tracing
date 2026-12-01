@@ -200,6 +200,7 @@ struct LightingRenderModule::VkShadowDenoiser
     legacy_vk::CreateShadowDenoiser create = nullptr;
     legacy_vk::DestroyShadowDenoiser destroy = nullptr;
     legacy_vk::DispatchShadowDenoiser dispatch = nullptr;
+    legacy_vk::DispatchProfiledShadowDenoiser dispatchProfiled = nullptr;
     legacy_vk::CreateShadowClassifier createClassifier = nullptr;
     legacy_vk::DestroyShadowClassifier destroyClassifier = nullptr;
     legacy_vk::DispatchShadowClassifier dispatchClassifier = nullptr;
@@ -207,10 +208,14 @@ struct LightingRenderModule::VkShadowDenoiser
     void* classifier = nullptr;
     PipelineObject* trace = nullptr;
     PipelineObject* buildDispatch = nullptr;
+    PipelineObject* traceVisibility = nullptr;
+    PipelineObject* reconstruct = nullptr;
     const Texture* hitMask = nullptr;
     const Texture* motion = nullptr;
     const Texture* output = nullptr;
     const Texture* activeMask = nullptr;
+    const Texture* visibility = nullptr;
+    std::array<const Texture*, 2> history{};
     const Buffer* tiles = nullptr;
     const Buffer* tileCount = nullptr;
     const Buffer* dispatchArgs = nullptr;
@@ -219,11 +224,17 @@ struct LightingRenderModule::VkShadowDenoiser
     uint32_t frame = 0;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t historyWidth = 0;
+    uint32_t historyHeight = 0;
+    uint32_t historyIndex = 0;
+    uint32_t historyResetFrame = 0;
 
     ~VkShadowDenoiser()
     {
         delete trace;
         delete buildDispatch;
+        delete traceVisibility;
+        delete reconstruct;
         if (classifier)
             destroyClassifier(classifier);
         if (context)
@@ -232,7 +243,7 @@ struct LightingRenderModule::VkShadowDenoiser
             FreeLibrary(library);
     }
 
-    void Init(bool denoise, bool classify, bool classifyInline)
+    void Init(bool denoise, bool classify, bool classifyInline, int custom, bool compact)
     {
         useDenoiser = denoise;
         useClassifier = classify;
@@ -246,6 +257,8 @@ struct LightingRenderModule::VkShadowDenoiser
             create = reinterpret_cast<legacy_vk::CreateShadowDenoiser>(GetProcAddress(library, "CauldronCreateShadowDenoiser"));
             destroy = reinterpret_cast<legacy_vk::DestroyShadowDenoiser>(GetProcAddress(library, "CauldronDestroyShadowDenoiser"));
             dispatch = reinterpret_cast<legacy_vk::DispatchShadowDenoiser>(GetProcAddress(library, "CauldronDispatchShadowDenoiser"));
+            dispatchProfiled = reinterpret_cast<legacy_vk::DispatchProfiledShadowDenoiser>(
+                GetProcAddress(library, "CauldronDispatchProfiledShadowDenoiser"));
             CauldronAssert(ASSERT_CRITICAL, create && destroy && dispatch, L"Invalid FidelityFX shadow denoiser bridge");
         }
         if (useClassifier)
@@ -270,7 +283,8 @@ struct LightingRenderModule::VkShadowDenoiser
             return GetDynamicResourcePool()->CreateTexture(&desc,
                 ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource, resize);
         };
-        hitMask = makeTexture(L"FidelityFX tile hit mask", ResourceFormat::R32_UINT, 8, 4);
+        if (!custom || classify)
+            hitMask = makeTexture(L"FidelityFX tile hit mask", ResourceFormat::R32_UINT, 8, 4);
         if (classifyInline)
             activeMask = makeTexture(L"FidelityFX active shadow pixels", ResourceFormat::R32_UINT, 8, 4);
         if (useDenoiser)
@@ -278,6 +292,22 @@ struct LightingRenderModule::VkShadowDenoiser
             output = makeTexture(L"FidelityFX denoised shadows", ResourceFormat::RGBA8_UNORM, 1, 1);
             motion = GetFramework()->GetRenderTexture(L"GBufferMotionVectorRT");
             CauldronAssert(ASSERT_CRITICAL, motion != nullptr, L"Missing G-buffer motion vectors for shadow denoising");
+        }
+        if (custom)
+        {
+            visibility = makeTexture(L"Multisample shadow visibility",
+                compact ? ResourceFormat::R16_FLOAT : ResourceFormat::R32_FLOAT, 1, 1);
+            if (custom == 4)
+            {
+                history[0] = makeTexture(L"Shadow history 0", ResourceFormat::R32_UINT, 1, 1);
+                history[1] = makeTexture(L"Shadow history 1", ResourceFormat::R32_UINT, 1, 1);
+                output = history[0];
+                motion = GetFramework()->GetRenderTexture(L"GBufferMotionVectorRT");
+                CauldronAssert(ASSERT_CRITICAL, motion != nullptr, L"Missing motion vectors for temporal shadow reconstruction");
+            }
+            else
+                output = custom == 1 ? visibility
+                    : makeTexture(L"Reconstructed shadow visibility", ResourceFormat::R32_FLOAT, 1, 1);
         }
         if (useClassifier)
         {
@@ -375,8 +405,50 @@ struct LightingRenderModule::VkShadowDenoiser
         ResourceBarrier(commands, 3, finish);
     }
 
+    void Reconstruct(CommandList* commands, ParameterSet* parameters, uint32_t w, uint32_t h)
+    {
+        const auto dispatchPass = [&](const wchar_t* name, PipelineObject* pipeline, const Texture* target) {
+            GPUScopedProfileCapture marker(commands, name);
+            const auto read = ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource;
+            const auto write = ResourceState::UnorderedAccess;
+            auto begin = Barrier::Transition(target->GetResource(), read, write);
+            ResourceBarrier(commands, 1, &begin);
+            parameters->Bind(commands, pipeline);
+            SetPipelineState(commands, pipeline);
+            Dispatch(commands, DivideRoundingUp(w, 8u), DivideRoundingUp(h, 8u), 1);
+            auto ready = Barrier::Transition(target->GetResource(), write, read);
+            ResourceBarrier(commands, 1, &ready);
+        };
+        dispatchPass(L"Multisample shadow ray queries", traceVisibility, visibility);
+        if (reconstruct)
+            dispatchPass(L"Custom shadow reconstruction", reconstruct, output);
+    }
+
+    bool PrepareHistory(ParameterSet* parameters, uint32_t w, uint32_t h, uint32_t simulationFrame)
+    {
+        if (!history[0])
+            return false;
+        const bool valid = historyWidth == w && historyHeight == h &&
+            (historyResetFrame == 0 || simulationFrame != historyResetFrame);
+        if (historyResetFrame && simulationFrame == historyResetFrame)
+            CAUDRON_LOG_INFO(L"Shadow temporal history reset at simulation frame %u", simulationFrame);
+        historyWidth = w;
+        historyHeight = h;
+        output = history[historyIndex];
+        historyIndex ^= 1u;
+        parameters->SetTextureSRV(history[historyIndex], ViewDimension::Texture2D, 15 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+        parameters->SetTextureSRV(output, ViewDimension::Texture2D, 8 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+        parameters->SetTextureUAV(output, ViewDimension::Texture2D, 6);
+        return valid;
+    }
+
     void Execute(CommandList* commands, ParameterSet* parameters, const Texture* normals, const Texture* sceneDepth, uint32_t w, uint32_t h)
     {
+        if (traceVisibility && !useClassifier)
+        {
+            Reconstruct(commands, parameters, w, h);
+            return;
+        }
         if (width != w || height != h)
         {
             if (context || classifier)
@@ -455,7 +527,11 @@ struct LightingRenderModule::VkShadowDenoiser
             ResourceBarrier(commands, 1, &reset);
         }
         if (!useDenoiser)
+        {
+            if (traceVisibility)
+                Reconstruct(commands, parameters, w, h);
             return;
+        }
         legacy_vk::ShadowFrame data{commands->GetImpl()->VKCmdBuffer(), ImageResource(hitMask), ImageResource(sceneDepth),
                                    ImageResource(motion), ImageResource(normals), ImageResource(output)};
         auto* camera = GetScene()->GetCurrentCamera();
@@ -469,7 +545,26 @@ struct LightingRenderModule::VkShadowDenoiser
         data.frame = frame++;
         {
             GPUScopedProfileCapture marker(commands, L"FidelityFX Shadow Denoiser dispatch");
-            const auto error = dispatch(context, data);
+            struct Timings
+            {
+                CommandList* commands;
+                ProfileCapture capture{};
+            } timings{commands};
+            const auto callback = +[](void* payload, const char* label) {
+                auto& timing = *static_cast<Timings*>(payload);
+                if (label)
+                {
+                    wchar_t wide[64]{};
+                    MultiByteToWideChar(CP_UTF8, 0, label, -1, wide, static_cast<int>(std::size(wide)));
+                    timing.capture = GetProfiler()->BeginGPU(timing.commands, wide);
+                }
+                else
+                {
+                    GetProfiler()->EndGPU(timing.commands, timing.capture);
+                }
+            };
+            const auto error = dispatchProfiled && GetConfig()->EnableBenchmark
+                ? dispatchProfiled(context, data, callback, &timings) : dispatch(context, data);
             CauldronAssert(ASSERT_CRITICAL, error == 0, L"FidelityFX shadow denoiser dispatch failed (0x%x)", error);
         }
         auto ready = Barrier::Transition(output->GetResource(), write, read);
@@ -484,6 +579,19 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     m_RayTracedShadows = initData.is_object() && initData.value("RayTracedShadows", false) &&
                         GetConfig()->BuildRayTracingAccelerationStructure && GetDevice()->FeatureSupported(DeviceFeature::RT_1_1);
     const bool denoise = m_RayTracedShadows && initData.value("FidelityFXShadowDenoiser", false);
+    const int custom = m_RayTracedShadows && !denoise
+        ? std::clamp(initData.value("FidelityFXCustomShadowDenoiser", 0), 0, 4) : 0;
+    const bool compact = custom == 3 && initData.value("FidelityFXShadowCompactVisibility", false);
+    if (compact)
+    {
+        VkFormatProperties3 storage{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 format{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &storage};
+        vkGetPhysicalDeviceFormatProperties2(GetDevice()->GetImpl()->VKPhysicalDevice(), VK_FORMAT_R16_SFLOAT, &format);
+        const auto required = VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
+        CauldronAssert(ASSERT_CRITICAL, (storage.optimalTilingFeatures & required) == required,
+            L"R16 shadow visibility requires sampled and formatless storage image support");
+    }
     const bool classify = m_RayTracedShadows && initData.value("FidelityFXShadowClassifier", false);
     const bool classifyInline = classify && !denoise && initData.value("FidelityFXShadowClassifierInline", false);
     const bool rawMask = m_RayTracedShadows && initData.value("FidelityFXRawShadowMask", false);
@@ -493,10 +601,12 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         if (surveyFrame)
             m_pShadowSurvey = new VkShadowSurvey(surveyFrame);
     }
-    if (denoise || classify || rawMask)
+    if (denoise || classify || rawMask || custom)
     {
         m_pShadowDenoiser = new VkShadowDenoiser;
-        m_pShadowDenoiser->Init(denoise, classify, classifyInline);
+        m_pShadowDenoiser->Init(denoise, classify, classifyInline, custom, compact);
+        if (GetConfig()->EnableBenchmark)
+            m_pShadowDenoiser->historyResetFrame = initData.value("FidelityFXShadowHistoryResetFrame", 0u);
     }
 #endif
     // Init resources
@@ -533,7 +643,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     if (m_pShadowDenoiser)
     {
         signatureDesc.AddTextureSRVSet(8 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
-        signatureDesc.AddTextureUAVSet(1, ShaderBindStage::Compute, 1);
+        if (m_pShadowDenoiser->hitMask)
+            signatureDesc.AddTextureUAVSet(1, ShaderBindStage::Compute, 1);
         if (classify)
         {
             signatureDesc.AddBufferUAVSet(2, ShaderBindStage::Compute, 1);
@@ -544,6 +655,22 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         {
             signatureDesc.AddTextureSRVSet(12 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
             signatureDesc.AddTextureUAVSet(3, ShaderBindStage::Compute, 1);
+        }
+        if (custom)
+        {
+            signatureDesc.AddTextureUAVSet(5, ShaderBindStage::Compute, 1);
+            if (classifyInline)
+                signatureDesc.AddTextureSRVSet(13 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+            if (custom > 1)
+            {
+                signatureDesc.AddTextureSRVSet(14 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+                signatureDesc.AddTextureUAVSet(6, ShaderBindStage::Compute, 1);
+            }
+            if (custom == 4)
+            {
+                signatureDesc.AddTextureSRVSet(15 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+                signatureDesc.AddTextureSRVSet(16 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+            }
         }
     }
 #endif
@@ -604,7 +731,10 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     if (m_RayTracedShadows)
     {
         defineList.emplace(L"RT_LIGHTING", L"1");
-        defineList.emplace(L"RT_SHADOW_RAYS", std::to_wstring(std::clamp(initData.value("ShadowRays", 1), 0, 48)));
+        const int shadowRays = std::clamp(initData.value("ShadowRays", 1), custom ? 1 : 0, custom == 3 ? 40 : 48);
+        defineList.emplace(L"RT_SHADOW_RAYS", std::to_wstring(shadowRays));
+        defineList.emplace(L"RT_SHADOW_SECONDARY_RAYS", std::to_wstring(std::clamp(
+            initData.value("SecondaryShadowRays", shadowRays), 0, 48)));
         defineList.emplace(L"RT_REFLECTION_RANGE", std::to_wstring(std::clamp(initData.value("ReflectionRange", 160), 0, 512)));
         defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
 #if defined(_VK)
@@ -622,7 +752,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
             defineList.emplace(L"RT_SHADOW_MASK", L"1");
             if (initData.value("FidelityFXShadowCenterRay", false))
                 defineList.emplace(L"RT_SHADOW_CENTER_RAY", L"1");
-            if (denoise)
+            if (denoise || custom)
                 defineList.emplace(L"RT_SHADOW_DENOISER", L"1");
             if (classify)
             {
@@ -638,13 +768,39 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
                 defineList.emplace(L"RT_ACTIVE_MASK", L"t" + std::to_wstring(12 + MAX_SHADOW_MAP_TEXTURES_COUNT));
             }
             defineList.emplace(L"RT_DENOISED_REGISTER", L"t" + std::to_wstring(8 + MAX_SHADOW_MAP_TEXTURES_COUNT));
-            PipelineDesc traceDesc;
-            traceDesc.SetRootSignature(m_pRootSignature);
-            traceDesc.GetImpl()->m_AllowMdlas = true;
-            auto traceShader = ShaderBuildDesc::Compute(L"lighting.hlsl",
-                classifyInline ? L"ScatterShadowTilesCS" : L"TraceShadowMaskCS", ShaderModel::SM6_5, &defineList);
-            traceDesc.AddShaderDesc(traceShader);
-            m_pShadowDenoiser->trace = PipelineObject::CreatePipelineObject(L"FidelityFX shadow mask trace", traceDesc);
+            const auto buildShadowPipeline = [&](const wchar_t* entry, const wchar_t* label) {
+                PipelineDesc shadowDesc;
+                shadowDesc.SetRootSignature(m_pRootSignature);
+                shadowDesc.GetImpl()->m_AllowMdlas = true;
+                auto shader = ShaderBuildDesc::Compute(L"lighting.hlsl", entry, ShaderModel::SM6_5, &defineList);
+                shadowDesc.AddShaderDesc(shader);
+                return PipelineObject::CreatePipelineObject(label, shadowDesc);
+            };
+            if (custom)
+            {
+                defineList.emplace(L"RT_SHADOW_CUSTOM", std::to_wstring(custom));
+                if (compact)
+                    defineList.emplace(L"RT_SHADOW_COMPACT", L"1");
+                if (custom == 3)
+                {
+                    defineList.emplace(L"RT_SHADOW_REFINE_RADIUS", std::to_wstring(
+                        std::clamp(initData.value("FidelityFXShadowRefineRadius", 1), 1, 3)));
+                    if (classifyInline && initData.value("FidelityFXShadowRecheckClassified", false))
+                        defineList.emplace(L"RT_SHADOW_RECHECK_CLASSIFIED", L"1");
+                }
+                defineList.emplace(L"RT_CLASSIFIED_HIT_REGISTER", L"t" + std::to_wstring(13 + MAX_SHADOW_MAP_TEXTURES_COUNT));
+                defineList.emplace(L"RT_SHADOW_VISIBILITY_REGISTER", L"t" + std::to_wstring(14 + MAX_SHADOW_MAP_TEXTURES_COUNT));
+                if (custom == 4)
+                {
+                    defineList.emplace(L"RT_SHADOW_HISTORY_REGISTER", L"t" + std::to_wstring(15 + MAX_SHADOW_MAP_TEXTURES_COUNT));
+                    defineList.emplace(L"RT_SHADOW_MOTION_REGISTER", L"t" + std::to_wstring(16 + MAX_SHADOW_MAP_TEXTURES_COUNT));
+                }
+                m_pShadowDenoiser->traceVisibility = buildShadowPipeline(L"TraceShadowVisibilityCS", L"Trace multisample visibility");
+                if (custom > 1)
+                    m_pShadowDenoiser->reconstruct = buildShadowPipeline(L"ReconstructShadowVisibilityCS", L"Reconstruct multisample visibility");
+            }
+            if (!custom || classify)
+                m_pShadowDenoiser->trace = buildShadowPipeline(classifyInline ? L"ScatterShadowTilesCS" : L"TraceShadowMaskCS", L"FidelityFX shadow mask trace");
             if (classify)
             {
                 PipelineDesc dispatchDesc;
@@ -697,9 +853,10 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         m_pParameters->SetTextureSRV(m_pReflectionHierarchy->texture, ViewDimension::Texture2D, 11 + MAX_SHADOW_MAP_TEXTURES_COUNT);
     if (m_pShadowDenoiser)
     {
-        m_pParameters->SetTextureSRV(denoise ? m_pShadowDenoiser->output : m_pShadowDenoiser->hitMask,
+        m_pParameters->SetTextureSRV(denoise || custom ? m_pShadowDenoiser->output : m_pShadowDenoiser->hitMask,
                                     ViewDimension::Texture2D, 8 + MAX_SHADOW_MAP_TEXTURES_COUNT);
-        m_pParameters->SetTextureUAV(m_pShadowDenoiser->hitMask, ViewDimension::Texture2D, 1);
+        if (m_pShadowDenoiser->hitMask)
+            m_pParameters->SetTextureUAV(m_pShadowDenoiser->hitMask, ViewDimension::Texture2D, 1);
         if (classify)
         {
             m_pParameters->SetBufferUAV(m_pShadowDenoiser->dispatchArgs, 2);
@@ -710,6 +867,22 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         {
             m_pParameters->SetTextureSRV(m_pShadowDenoiser->activeMask, ViewDimension::Texture2D, 12 + MAX_SHADOW_MAP_TEXTURES_COUNT);
             m_pParameters->SetTextureUAV(m_pShadowDenoiser->activeMask, ViewDimension::Texture2D, 3);
+        }
+        if (custom)
+        {
+            m_pParameters->SetTextureUAV(m_pShadowDenoiser->visibility, ViewDimension::Texture2D, 5);
+            if (classifyInline)
+                m_pParameters->SetTextureSRV(m_pShadowDenoiser->hitMask, ViewDimension::Texture2D, 13 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+            if (custom > 1)
+            {
+                m_pParameters->SetTextureSRV(m_pShadowDenoiser->visibility, ViewDimension::Texture2D, 14 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+                m_pParameters->SetTextureUAV(m_pShadowDenoiser->output, ViewDimension::Texture2D, 6);
+            }
+            if (custom == 4)
+            {
+                m_pParameters->SetTextureSRV(m_pShadowDenoiser->history[1], ViewDimension::Texture2D, 15 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+                m_pParameters->SetTextureSRV(m_pShadowDenoiser->motion, ViewDimension::Texture2D, 16 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+            }
         }
     }
 #endif
@@ -836,10 +1009,6 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
     m_LightingConstantData.ShadowSampleFrame = GetFramework()->GetBenchmarkSimulationFrame();
     if (!GetConfig()->EnableBenchmark)
         m_LightingConstantData.ShadowSampleFrame = static_cast<uint32_t>(GetFramework()->GetFrameID());
-    BufferAddressInfo bufferInfo  = GetDynamicBufferPool()->AllocConstantBuffer(sizeof(LightingCBData), &m_LightingConstantData);
-
-    // Update constant buffers
-    m_pParameters->UpdateRootConstantBuffer(&bufferInfo, 2);
 
     // Scale the work accordingly
     const ResolutionInfo& resInfo = GetFramework()->GetResolutionInfo();
@@ -856,6 +1025,13 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
         dispatchHeight = resInfo.UpscaleHeight;
     }
 
+#if defined(_VK)
+    if (m_pShadowDenoiser)
+        m_LightingConstantData.ShadowHistoryValid = m_pShadowDenoiser->PrepareHistory(
+            m_pParameters, dispatchWidth, dispatchHeight, m_LightingConstantData.ShadowSampleFrame);
+#endif
+    BufferAddressInfo bufferInfo = GetDynamicBufferPool()->AllocConstantBuffer(sizeof(LightingCBData), &m_LightingConstantData);
+    m_pParameters->UpdateRootConstantBuffer(&bufferInfo, 2);
     const uint32_t numGroupX = DivideRoundingUp(dispatchWidth, g_NumThreadX);
     const uint32_t numGroupY = DivideRoundingUp(dispatchHeight, g_NumThreadY);
 #if defined(_VK)

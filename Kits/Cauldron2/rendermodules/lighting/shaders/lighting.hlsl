@@ -160,7 +160,11 @@ bool RequiresShadowRays(uint2 pixel)
 }
 #endif
 #if RT_SHADOW_DENOISER
+#if RT_SHADOW_CUSTOM == 4
+Texture2D<uint> DenoisedShadow : register(RT_DENOISED_REGISTER);
+#else
 Texture2D<float4> DenoisedShadow : register(RT_DENOISED_REGISTER);
+#endif
 #elif RT_SHADOW_MASK
 Texture2D<uint> ClassifiedShadowMask : register(RT_DENOISED_REGISTER);
 float ReadShadowMask(uint2 pixel)
@@ -186,34 +190,35 @@ float TraceDirectionalShadow(float3 origin, float3 direction)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
 }
 
-float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
+float RayTracedDirectionalShadowBudget(float3 position, float3 normal, float3 towardLight, uint count)
 {
-#if RT_SHADOW_RAYS == 0
-    return 1.0f;
-#else
+    if (count == 0)
+        return 1.0f;
     const float3 direction = normalize(towardLight);
     if (dot(normal, direction) <= 0.0f)
         return 1.0f;
     const float3 origin = position + normal * 0.008f;
-#if RT_SHADOW_RAYS == 1
-    return TraceDirectionalShadow(origin, direction);
-#else
+    if (count == 1)
+        return TraceDirectionalShadow(origin, direction);
     const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(axis, direction));
     const float3 bitangent = cross(direction, tangent);
     float visibility = 0.0f;
     [loop]
-    for (uint i = 0; i < RT_SHADOW_RAYS; ++i)
+    for (uint i = 0; i < count; ++i)
     {
-        const float radius = 0.012f * sqrt((i + 0.5f) / RT_SHADOW_RAYS);
+        const float radius = 0.012f * sqrt((i + 0.5f) / count);
         float s, c;
         sincos(2.39996323f * i, s, c);
         const float3 sampleDirection = normalize(direction + radius * (c * tangent + s * bitangent));
         visibility += TraceDirectionalShadow(origin, sampleDirection);
     }
-    return visibility / RT_SHADOW_RAYS;
-#endif
-#endif
+    return visibility / count;
+}
+
+float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
+{
+    return RayTracedDirectionalShadowBudget(position, normal, towardLight, RT_SHADOW_RAYS);
 }
 
 float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize, uint2 sourcePixel)
@@ -293,11 +298,21 @@ void CountShadowRaysCS(uint3 id : SV_DispatchThreadID)
                 continue;
             const float3 normal = DeCompressNormals(NormalTexture[id.xy].xyz);
             const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
-            eligible = dot(normal, direction) > 0.0f ? RT_SHADOW_RAYS : 0u;
-#if RT_CLASSIFIER_INLINE
-            emitted = RequiresShadowRays(id.xy) ? eligible : 0u;
+            const bool facing = dot(normal, direction) > 0.0f;
+#if RT_SHADOW_CUSTOM
+            eligible = facing ? 40u : 0u;
+            emitted = facing ? RT_SHADOW_RAYS : 0u;
 #else
+            eligible = facing ? RT_SHADOW_RAYS : 0u;
             emitted = eligible;
+#endif
+#if RT_CLASSIFIER_INLINE
+            if (!RequiresShadowRays(id.xy))
+                emitted = 0u;
+#endif
+#if RT_SHADOW_CUSTOM == 3
+            if (facing && DenoisedShadow[id.xy].x >= 2.0f)
+                emitted = 40u;
 #endif
             break;
         }
@@ -432,6 +447,10 @@ float2 RescaleUVForUpscaler(float2 uv)
 }
 
 //--------------------------------------------------------------------------------------
+#if RT_SHADOW_CUSTOM
+#include "shadow_reconstruction.h"
+#endif
+
 // Main function
 //--------------------------------------------------------------------------------------
 [numthreads(NUM_THREAD_X, NUM_THREAD_Y, 1)]

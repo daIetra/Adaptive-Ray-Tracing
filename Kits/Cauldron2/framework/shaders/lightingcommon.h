@@ -29,6 +29,7 @@ struct LightingCBData
     mutable float IBLFactor = 1.0f;
     mutable float SpecularIBLFactor = 1.0f;
     uint32_t ShadowSampleFrame = 0;
+    uint32_t ShadowHistoryValid = 0;
 };
 #else
 cbuffer LightingCBData : register(IBL_INDEX)
@@ -36,6 +37,7 @@ cbuffer LightingCBData : register(IBL_INDEX)
     float IBLFactor : packoffset(c0.x);
     float SpecularIBLFactor : packoffset(c0.y);
     uint ShadowSampleFrame : packoffset(c0.z);
+    uint ShadowHistoryValid : packoffset(c0.w);
 }
 
 // Calculation of the lighting contribution from an optional Image Based Light source.
@@ -93,13 +95,13 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
         {
 #if RT_SHADOW_MASK
             if (usedDirectionalMask
-#if RT_CLASSIFIER_INLINE
+#if RT_CLASSIFIER_INLINE && !RT_SHADOW_CUSTOM
                 || RequiresShadowRays(pixelInfo.pixelCoordinates.xy)
 #endif
             )
             {
-                shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
-                    LightInfo.LightInfo[i].DirectionRange.xyz);
+                shadowFactor = RayTracedDirectionalShadowBudget(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+                    LightInfo.LightInfo[i].DirectionRange.xyz, RT_SHADOW_SECONDARY_RAYS);
 #if RT_CLASSIFIER_INLINE
                 usedDirectionalMask = true;
 #endif
@@ -107,7 +109,15 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
             else
             {
 #if RT_SHADOW_DENOISER
+#if RT_SHADOW_CUSTOM == 4
+                shadowFactor = f16tof32(DenoisedShadow[pixelInfo.pixelCoordinates.xy] & 0xffffu);
+#else
                 shadowFactor = DenoisedShadow[pixelInfo.pixelCoordinates.xy].x;
+#endif
+#if RT_SHADOW_CUSTOM == 3 && RT_SHADOW_SURVEY
+                if (shadowFactor >= 2.0f)
+                    shadowFactor -= 2.0f;
+#endif
 #else
                 shadowFactor = ReadShadowMask(pixelInfo.pixelCoordinates.xy);
 #endif

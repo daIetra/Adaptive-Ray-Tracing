@@ -4,6 +4,11 @@ param(
     [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
     [ValidateRange(0,48)][int]$ShadowRays = 1,
+    [ValidateRange(-1,48)][int]$SecondaryShadowRays = -1,
+    [ValidateSet('off','raw','spatial','refine','temporal')][string]$CustomShadowDenoiser = 'off',
+    [ValidateRange(0,10000)][int]$ShadowHistoryResetFrame = 0,
+    [ValidateRange(1,3)][int]$ShadowRefineRadius = 1,
+    [switch]$ShadowCompactVisibility, [switch]$ShadowRecheckClassified,
     [switch]$ShadowDenoiser, [switch]$ShadowClassifier, [switch]$ShadowClassifierInline,
     [ValidateRange(0,2)][int]$ShadowClassifierGuard = 0,
     [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
@@ -24,9 +29,26 @@ if ($ShadowClassifierInline -and (!$ShadowClassifier -or $ShadowDenoiser -or $Ra
 if ($ShadowClassifierGuard -and !$ShadowClassifierInline) {
     throw 'The tile guard requires inline classifier mode.'
 }
+if ($CustomShadowDenoiser -ne 'off' -and (!$ShadowRays -or $ShadowDenoiser -or $RawShadowMask -or
+    ($ShadowClassifier -and !$ShadowClassifierInline) -or $Fsr -or $FsrNativeAA -or
+    ($CustomShadowDenoiser -eq 'refine' -and $ShadowRays -gt 40))) {
+    throw 'Custom shadow reconstruction requires native resolution, a valid ray budget and optional inline classification.'
+}
 if ($ShadowSurveyFrame -and (!$Motion -or !$ShadowRays -or $ShadowSurveyFrame -gt $Frames -or $ShadowDenoiser -or
     ($ShadowClassifier -and !$ShadowClassifierInline) -or $RawShadowMask -or $Fsr -or $FsrNativeAA)) {
     throw 'The shadow-ray survey requires motion, native resolution, and direct or inline multisample shadows.'
+}
+if ($ShadowHistoryResetFrame -and ($CustomShadowDenoiser -ne 'temporal' -or !$Motion)) {
+    throw 'History reset controls require temporal reconstruction with a fixed simulation step.'
+}
+if ($ShadowCompactVisibility -and $CustomShadowDenoiser -ne 'refine') {
+    throw 'Compact shadow visibility requires adaptive refinement.'
+}
+if ($ShadowRecheckClassified -and ($CustomShadowDenoiser -ne 'refine' -or !$ShadowClassifierInline)) {
+    throw 'Rechecking classified pixels requires combined shadow refinement and inline classification.'
+}
+if ($ShadowSurveyFrame -and $CustomShadowDenoiser -ne 'off' -and $ShadowRays -gt 40) {
+    throw 'The custom shadow survey compares to a reference of 40 rays.'
 }
 if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
     throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
@@ -62,6 +84,20 @@ $options.RenderModuleOverrides.LightingRenderModule = @{
 }
 if ($ShadowSurveyFrame) {
     $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowSurveyFrame = $ShadowSurveyFrame
+}
+if ($SecondaryShadowRays -ge 0) {
+    $options.RenderModuleOverrides.LightingRenderModule.SecondaryShadowRays = $SecondaryShadowRays
+}
+if ($CustomShadowDenoiser -ne 'off') {
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXCustomShadowDenoiser = @('off','raw','spatial','refine','temporal').IndexOf($CustomShadowDenoiser)
+}
+if ($ShadowHistoryResetFrame) {
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowHistoryResetFrame = $ShadowHistoryResetFrame
+}
+if ($CustomShadowDenoiser -eq 'refine') {
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowRefineRadius = $ShadowRefineRadius
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowCompactVisibility = [bool]$ShadowCompactVisibility
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowRecheckClassified = [bool]$ShadowRecheckClassified
 }
 $options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
 $options.RenderModuleOverrides.FSRApiRenderModule.NativeResolution = !($Fsr -or $FsrNativeAA)
