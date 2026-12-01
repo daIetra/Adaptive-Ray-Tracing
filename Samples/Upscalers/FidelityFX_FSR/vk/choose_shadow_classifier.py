@@ -39,7 +39,8 @@ def read_run(folder, classified, inline=False):
             required.extend((INDIRECT, SCATTER))
     if any(not all(pass_name in frame["gpu_pass_ms"] for pass_name in required) for frame in frames):
         raise ValueError(f"{folder} is missing GPU profiling labels")
-    settings_key = (options["Content"], lighting, options["RayTracingLayout"],
+    settings_key = (options["Content"], options.get("Allocations"), options.get("Presentation"),
+                    options.get("BenchmarkCameraMotion"), lighting, options["RayTracingLayout"],
                     options["BenchmarkFixedDelta"], data["DisplayResolution"],
                     [frame["simulation_frame"] for frame in frames])
     return settings_key, frames
