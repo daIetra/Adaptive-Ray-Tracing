@@ -150,6 +150,15 @@ StructuredBuffer<uint4> ClassifiedTiles : register(RT_TILE_LIST);
 StructuredBuffer<uint> ClassifiedTileCount : register(RT_TILE_COUNT);
 RWStructuredBuffer<uint> ClassifiedDispatchArgs : register(u2);
 #endif
+#if RT_CLASSIFIER_INLINE
+Texture2D<uint> ClassifiedActiveMask : register(RT_ACTIVE_MASK);
+RWTexture2D<uint> ActiveMaskOutput : register(u3);
+bool RequiresShadowRays(uint2 pixel)
+{
+    const uint lane = (pixel.y & 3u) * 8 + (pixel.x & 7u);
+    return (ClassifiedActiveMask[pixel / uint2(8, 4)] & (1u << lane)) != 0u;
+}
+#endif
 #if RT_SHADOW_DENOISER
 Texture2D<float4> DenoisedShadow : register(RT_DENOISED_REGISTER);
 #elif RT_SHADOW_MASK
@@ -272,11 +281,38 @@ Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
 [numthreads(1, 1, 1)]
 void BuildShadowDispatchCS()
 {
-    const uint lanes = ClassifiedTileCount[0];
+    uint lanes = ClassifiedTileCount[0];
+#if RT_CLASSIFIER_INLINE
+    lanes = (lanes + 63u) / 64u;
+#endif
     ClassifiedDispatchArgs[0] = min(lanes, 1024u);
     ClassifiedDispatchArgs[1] = (lanes + 1023u) / 1024u;
     ClassifiedDispatchArgs[2] = 1u;
 }
+#if RT_CLASSIFIER_INLINE
+[numthreads(64, 1, 1)]
+void ScatterShadowTilesCS(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint index = (group.y * 1024u + group.x) * 64u + lane;
+    if (index >= ClassifiedTileCount[0])
+        return;
+    const uint4 item = ClassifiedTiles[index];
+    const uint2 tile = uint2(item.x & 0xffffu, item.x >> 16);
+#if RT_CLASSIFIER_GUARD == 2
+    uint2 dimensions;
+    ActiveMaskOutput.GetDimensions(dimensions.x, dimensions.y);
+    const int2 first = max(int2(tile) - 1, 0);
+    const int2 last = min(int2(tile) + 1, int2(dimensions) - 1);
+    for (int y = first.y; y <= last.y; ++y)
+        for (int x = first.x; x <= last.x; ++x)
+            InterlockedOr(ActiveMaskOutput[int2(x, y)], 0xffffffffu);
+#elif RT_CLASSIFIER_GUARD == 1
+    ActiveMaskOutput[tile] = 0xffffffffu;
+#else
+    ActiveMaskOutput[tile] = item.y;
+#endif
+}
+#endif
 #endif
 
 [numthreads(8, 4, 1)]

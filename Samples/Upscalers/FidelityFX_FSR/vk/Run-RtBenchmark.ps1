@@ -4,16 +4,24 @@ param(
     [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
     [ValidateRange(0,48)][int]$ShadowRays = 1,
-    [switch]$ShadowDenoiser, [switch]$ShadowClassifier,
+    [switch]$ShadowDenoiser, [switch]$ShadowClassifier, [switch]$ShadowClassifierInline,
+    [ValidateRange(0,2)][int]$ShadowClassifierGuard = 0,
     [switch]$RawShadowMask, [switch]$ShadowCenterRay,
     [switch]$HybridReflections,
     [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
+    [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
     [string]$BinaryDir = "$PSScriptRoot/x64/Release"
 )
 
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $BinaryDir).Path
+if ($ShadowClassifierInline -and (!$ShadowClassifier -or $ShadowDenoiser -or $RawShadowMask)) {
+    throw 'Inline classifier experiments require the classifier on its own.'
+}
+if ($ShadowClassifierGuard -and !$ShadowClassifierInline) {
+    throw 'The tile guard requires inline classifier mode.'
+}
 if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
     throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
 }
@@ -35,6 +43,8 @@ $options.RenderModuleOverrides.LightingRenderModule = @{
     ShadowRays = $ShadowRays
     FidelityFXShadowDenoiser = [bool]$ShadowDenoiser
     FidelityFXShadowClassifier = [bool]$ShadowClassifier
+    FidelityFXShadowClassifierInline = [bool]$ShadowClassifierInline
+    FidelityFXShadowClassifierGuard = $ShadowClassifierGuard
     FidelityFXRawShadowMask = [bool]$RawShadowMask
     FidelityFXShadowCenterRay = [bool]$ShadowCenterRay
     FidelityFXHybridReflections = [bool]$HybridReflections
@@ -45,7 +55,7 @@ $options.RenderModuleOverrides.FSRApiRenderModule.NativeResolution = !($Fsr -or 
 $options.RenderModuleOverrides.FSRApiRenderModule.FsrNativeAA = [bool]$FsrNativeAA
 $options.RenderModuleOverrides.FSRApiRenderModule.FsrDisableSharpening = [bool]$FsrNoSharpening
 if ($Motion) {
-    $options.BenchmarkFixedDelta = 1.0 / 60.0
+    $options.BenchmarkFixedDelta = $MotionScale / 60.0
     $options.BenchmarkCameraMotion = $true
 }
 if ($Scene) {

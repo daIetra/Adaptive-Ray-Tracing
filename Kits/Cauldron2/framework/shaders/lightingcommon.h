@@ -92,9 +92,18 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
         if (LightInfo.LightInfo[i].Type == 0)
         {
 #if RT_SHADOW_MASK
-            if (usedDirectionalMask)
+            if (usedDirectionalMask
+#if RT_CLASSIFIER_INLINE
+                || RequiresShadowRays(pixelInfo.pixelCoordinates.xy)
+#endif
+            )
+            {
                 shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
                     LightInfo.LightInfo[i].DirectionRange.xyz);
+#if RT_CLASSIFIER_INLINE
+                usedDirectionalMask = true;
+#endif
+            }
             else
             {
 #if RT_SHADOW_DENOISER

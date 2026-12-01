@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 
-def build_district(directory, grid, detail=0):
+def build_district(directory, grid, detail=0, additional_lights=0):
     blob = bytearray()
     document = {
         "asset": {"version": "2.0", "generator": "Cauldron RT district"},
@@ -142,6 +142,16 @@ def build_district(directory, grid, detail=0):
     angle = -0.85
     node("Sun", [0, 15, 0], rotation=[math.sin(angle / 2), 0, 0, math.cos(angle / 2)],
          extensions={"KHR_lights_punctual": {"light": 0}})
+    for light_index in range(1, additional_lights + 1):
+        lights = document["extensions"]["KHR_lights_punctual"]["lights"]
+        lights.append({"type": "directional", "name": f"Fill {light_index}",
+                       "color": [0.71, 0.83, 1.0], "intensity": 0.75 / light_index})
+        angle = -0.65 + 0.2 * light_index
+        fill = node(f"Fill {light_index}", [12 * light_index, 9, 0],
+                    rotation=[0, math.sin(angle / 2), 0, math.cos(angle / 2)],
+                    extensions={"KHR_lights_punctual": {"light": len(lights) - 1}})
+        animate(fill, "rotation", [scalar for offset in (0, 0.2, 0, -0.2, 0)
+                                   for scalar in (0, math.sin((angle + offset) / 2), 0, math.cos((angle + offset) / 2))])
     pitch = -0.28
     node("DistrictCamera", [8, 8, 35], rotation=[math.sin(pitch / 2), 0, 0, math.cos(pitch / 2)], camera=0)
     document["buffers"] = [{"byteLength": len(blob), "uri": "district.bin"}]
@@ -181,12 +191,13 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--grid", type=int, default=14)
     parser.add_argument("--detail", type=int, choices=range(9), default=0)
+    parser.add_argument("--additional-lights", type=int, choices=range(3), default=0)
     parser.add_argument("--character", type=Path)
     args = parser.parse_args()
     if not 4 <= args.grid <= 30:
         parser.error("--grid must be in [4, 30]")
     args.output.mkdir(parents=True, exist_ok=True)
-    build_district(args.output, args.grid, args.detail)
+    build_district(args.output, args.grid, args.detail, args.additional_lights)
     if args.character:
         unpack_character(args.character, args.output)
 
