@@ -79,13 +79,80 @@ float4 SamplePrefilteredCube(float3 reflection, float lod)
 
 #if RT_LIGHTING
 RaytracingAccelerationStructure LightingTlas : register(RT_TLAS_REGISTER);
+#if RT_HYBRID_REFLECTIONS
+Texture2D<float> ReflectionDepthHierarchy : register(RT_HIERARCHY_REGISTER);
+#define FFX_SSSR_OPTION_INVERTED_DEPTH RT_INVERTED_DEPTH
+#if RT_INVERTED_DEPTH
+#define FFX_SSSR_INVERTED_DEPTH_RANGE
+#endif
+#define f32 float
+#define g_inv_proj SceneInfo.CameraInfo.InvProjectionMatrix
+float3 InvProjectPosition(float3 position, float4x4 inverseProjection)
+{
+    const float4 view = mul(inverseProjection,
+        float4(position.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), position.z, 1));
+    return view.xyz / view.w;
+}
+float FFX_SSSR_LoadDepth(int2 position, int mip)
+{
+    uint width, height, levels;
+    if (mip == 0)
+    {
+        DepthTexture.GetDimensions(width, height);
+        return DepthTexture.Load(int3(clamp(position, 0, int2(width, height) - 1), 0)).x;
+    }
+    ReflectionDepthHierarchy.GetDimensions(mip - 1, width, height, levels);
+    return ReflectionDepthHierarchy.Load(int3(clamp(position, 0, int2(width, height) - 1), mip - 1));
+}
+float3 FFX_SSSR_LoadWorldSpaceNormal(int2 position)
+{
+    return DeCompressNormals(NormalTexture[position].xyz);
+}
+#include "ffx_sssr_intersect.h"
+#include "sample_ggx_vndf.h"
+#undef g_inv_proj
+#undef f32
+
+float3 ProjectReflectionPosition(float4 clip)
+{
+    const float3 ndc = clip.xyz / clip.w;
+    return float3(ndc.xy * float2(0.5f, -0.5f) + 0.5f, ndc.z);
+}
+
+bool TraceScreenReflection(RayDesc ray, uint2 renderSize, out uint2 hitPixel)
+{
+    hitPixel = 0;
+    const float4 origin = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(ray.Origin, 1));
+    const float4 step = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(ray.Origin + ray.Direction, 1));
+    if (origin.w <= 0.0f || step.w <= 0.0f)
+        return false;
+    const float3 p = ProjectReflectionPosition(origin);
+    const float3 d = ProjectReflectionPosition(step) - p;
+    bool valid;
+    uint iterations;
+    const float3 hit = FFX_SSSR_HierarchicalRaymarch(p, d, true, renderSize, 0, 0, 48, valid, iterations);
+    if (!valid || iterations >= 48 || any(hit.xy < 0.0f) || any(hit.xy >= 1.0f))
+        return false;
+    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, 0.4f) < 0.9f)
+        return false;
+    hitPixel = uint2(hit.xy * renderSize);
+    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
+        float4(hit.xy * float2(2.f, -2.f) + float2(-1.f, 1.f), DepthTexture[hitPixel].x, 1));
+    const float3 delta = world.xyz / world.w - ray.Origin;
+    const float alongRay = dot(delta, ray.Direction);
+    return alongRay > ray.TMin && alongRay < ray.TMax &&
+           length(delta - alongRay * ray.Direction) <= 0.4f &&
+           BaseColorAlphaTexture[hitPixel].a > 0.0f;
+}
+#endif
 #if RT_SHADOW_CLASSIFIER
 StructuredBuffer<uint4> ClassifiedTiles : register(RT_TILE_LIST);
 StructuredBuffer<uint> ClassifiedTileCount : register(RT_TILE_COUNT);
+RWStructuredBuffer<uint> ClassifiedDispatchArgs : register(u2);
 #endif
 #if RT_SHADOW_DENOISER
 Texture2D<float4> DenoisedShadow : register(RT_DENOISED_REGISTER);
-#elif RT_SHADOW_CLASSIFIER
+#elif RT_SHADOW_MASK
 Texture2D<uint> ClassifiedShadowMask : register(RT_DENOISED_REGISTER);
 float ReadShadowMask(uint2 pixel)
 {
@@ -93,11 +160,8 @@ float ReadShadowMask(uint2 pixel)
     return (ClassifiedShadowMask[pixel / uint2(8, 4)] & (1u << lane)) ? 0.0f : 1.0f;
 }
 #endif
-#if RT_SHADOW_DENOISER || RT_SHADOW_CLASSIFIER
+#if RT_SHADOW_MASK
 RWTexture2D<uint> ShadowTileMask : register(u1);
-#endif
-#if RT_SHADOW_DENOISER
-RWTexture2D<float> ShadowDepth : register(u2);
 #endif
 
 float TraceDirectionalShadow(float3 origin, float3 direction)
@@ -143,7 +207,7 @@ float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLi
 #endif
 }
 
-float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize)
+float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize, uint2 sourcePixel)
 {
 #if RT_REFLECTION_RANGE == 0
     return 0.0f;
@@ -157,6 +221,23 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
     ray.Direction = reflect(incident, normal);
     ray.TMin = 0.002f;
     ray.TMax = RT_REFLECTION_RANGE;
+#if RT_HYBRID_REFLECTIONS
+    const float3 axis = abs(normal.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
+    const float3 tangent = normalize(cross(axis, normal));
+    const float3 bitangent = cross(normal, tangent);
+    const float3 view = -incident;
+    const uint hash = (sourcePixel.x * 1597334677u) ^ (sourcePixel.y * 3812015801u);
+    const float2 seed = float2(hash & 65535u, hash >> 16) / 65536.f;
+    const float alpha = max(0.005f, (1.f - smoothness) * (1.f - smoothness));
+    const float3 halfVector = SampleGGXVNDF(float3(dot(view, tangent), dot(view, bitangent), max(1e-4f, dot(view, normal))),
+        alpha, alpha, seed.x, seed.y);
+    const float3 reflected = reflect(incident, tangent * halfVector.x + bitangent * halfVector.y + normal * halfVector.z);
+    if (dot(reflected, normal) > 0.0f)
+        ray.Direction = reflected;
+    uint2 hitPixel;
+    if (TraceScreenReflection(ray, renderSize, hitPixel))
+        return BaseColorAlphaTexture[hitPixel].rgb * weight * 0.25f;
+#endif
     RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
     query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
     while (query.Proceed()) {}
@@ -186,15 +267,24 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
 #include "lightingcommon.h"
 Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
 
-#if RT_SHADOW_DENOISER || RT_SHADOW_CLASSIFIER
-groupshared uint OccludedPixels;
+#if RT_SHADOW_MASK
+#if RT_SHADOW_CLASSIFIER
+[numthreads(1, 1, 1)]
+void BuildShadowDispatchCS()
+{
+    const uint lanes = ClassifiedTileCount[0];
+    ClassifiedDispatchArgs[0] = min(lanes, 1024u);
+    ClassifiedDispatchArgs[1] = (lanes + 1023u) / 1024u;
+    ClassifiedDispatchArgs[2] = 1u;
+}
+#endif
 
 [numthreads(8, 4, 1)]
 void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint2 size = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
 #if RT_SHADOW_CLASSIFIER
-    const uint tileIndex = tile.y * ((size.x + 7) / 8) + tile.x;
+    const uint tileIndex = tile.y * 1024u + tile.x;
     if (tileIndex >= ClassifiedTileCount[0])
         return;
     const uint4 item = ClassifiedTiles[tileIndex];
@@ -204,17 +294,12 @@ void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupI
 #else
     const bool active = true;
 #endif
-    if (lane == 0)
-        OccludedPixels = 0;
-    GroupMemoryBarrierWithGroupSync();
+    bool occluded = false;
     if (all(pixel.xy < size))
     {
         const float depth = DepthTexture[pixel.xy].x;
-#if RT_SHADOW_DENOISER && !RT_SHADOW_CLASSIFIER
-        ShadowDepth[pixel.xy] = depth;
-#endif
         if (!active)
-            InterlockedOr(OccludedPixels, 1u << lane);
+            occluded = true;
         else if (BaseColorAlphaTexture[pixel.xy].a > 0.0f)
         {
             for (int light = 0; light < LightInfo.LightCount; ++light)
@@ -225,9 +310,13 @@ void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupI
                 const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
                 if (dot(normal, direction) > 0.0f)
                 {
-                    const float2 uv = (float2(pixel.xy) + 0.5f) / size;
+                    const float2 uv = GetUV(pixel.xy, 1.0f / float2(size));
                     const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
                         float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), depth, 1));
+#if RT_SHADOW_CENTER_RAY
+                    const float visibility = RayTracedDirectionalShadow(world.xyz / world.w, normal,
+                        LightInfo.LightInfo[light].DirectionRange.xyz);
+#else
                     const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
                     const float3 tangent = normalize(cross(axis, direction));
                     const float3 bitangent = cross(direction, tangent);
@@ -237,31 +326,25 @@ void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupI
                     float s, c;
                     sincos(6.28318531f * samplePoint.x, s, c);
                     const float3 ray = normalize(direction + 0.012f * sqrt(samplePoint.y) * (c * tangent + s * bitangent));
-                    if (TraceDirectionalShadow(world.xyz / world.w + 0.008f * normal, ray) == 0.0f)
-                        InterlockedOr(OccludedPixels, 1u << lane);
+                    const float visibility = TraceDirectionalShadow(world.xyz / world.w + 0.008f * normal, ray);
+#endif
+                    occluded = visibility == 0.0f;
                 }
                 break;
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
+    // As in the SDK sample, one 32-thread group fits in one RDNA wave.
+    const uint occludedPixels = WaveActiveBitOr(occluded ? (1u << lane) : 0u);
     if (lane == 0)
 #if RT_SHADOW_CLASSIFIER
-        ShadowTileMask[tile.xy] &= OccludedPixels;
+        ShadowTileMask[tile.xy] &= occludedPixels;
 #else
-        ShadowTileMask[tile.xy] = OccludedPixels;
+        ShadowTileMask[tile.xy] = occludedPixels;
 #endif
 }
 #endif
 
-#if RT_SHADOW_DENOISER && RT_SHADOW_CLASSIFIER
-[numthreads(8, 4, 1)]
-void CopyShadowDepthCS(uint3 pixel : SV_DispatchThreadID)
-{
-    if (all(pixel.xy < uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy)))
-        ShadowDepth[pixel.xy] = DepthTexture[pixel.xy].x;
-}
-#endif
 
 
 //--------------------------------------------------------------------------------------
@@ -335,7 +418,7 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
 #if RT_LIGHTING
     lightingColor += VisibleRayReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
                                            1.0f - sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
-                                           pixelInfo.pixelAoRoughnessMetallic.b, renderSize);
+                                           pixelInfo.pixelAoRoughnessMetallic.b, renderSize, dtID.xy);
 #endif
 
     ColorTarget[dtID.xy] = float4(lightingColor, 1.f);

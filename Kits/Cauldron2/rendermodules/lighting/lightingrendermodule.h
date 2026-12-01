@@ -73,6 +73,8 @@ private:
 #if defined(_VK)
     struct VkShadowDenoiser;
     VkShadowDenoiser* m_pShadowDenoiser = nullptr;
+    struct VkReflectionHierarchy;
+    VkReflectionHierarchy* m_pReflectionHierarchy = nullptr;
 #endif
     bool m_RayTracedShadows = false;
 

@@ -5,6 +5,8 @@ param(
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
     [ValidateRange(0,48)][int]$ShadowRays = 1,
     [switch]$ShadowDenoiser, [switch]$ShadowClassifier,
+    [switch]$RawShadowMask, [switch]$ShadowCenterRay,
+    [switch]$HybridReflections,
     [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
     [string]$BinaryDir = "$PSScriptRoot/x64/Release"
@@ -15,8 +17,8 @@ $bin = (Resolve-Path -LiteralPath $BinaryDir).Path
 if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
     throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
 }
-if (($ShadowDenoiser -or $ShadowClassifier) -and $ShadowRays -ne 1) {
-    throw 'The FidelityFX shadow path traces at most one shadow ray per pixel.'
+if ($HybridReflections -and ($Fsr -or $FsrNativeAA -or $ReflectionRange -eq 0 -or $Width -lt 64 -or $Height -lt 64)) {
+    throw 'The experimental hybrid reflections require native resolution and enabled reflections.'
 }
 $out = New-Item -ItemType Directory -Path $Output
 $config = Join-Path $bin 'configs/fsrapiconfig.json'
@@ -33,6 +35,9 @@ $options.RenderModuleOverrides.LightingRenderModule = @{
     ShadowRays = $ShadowRays
     FidelityFXShadowDenoiser = [bool]$ShadowDenoiser
     FidelityFXShadowClassifier = [bool]$ShadowClassifier
+    FidelityFXRawShadowMask = [bool]$RawShadowMask
+    FidelityFXShadowCenterRay = [bool]$ShadowCenterRay
+    FidelityFXHybridReflections = [bool]$HybridReflections
     ReflectionRange = $ReflectionRange
 }
 $options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
@@ -80,6 +85,9 @@ try {
     }
     if ($ShadowClassifier -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX Shadow Classifier dispatch' } | Select-Object -First 1)) {
         throw 'FidelityFX classifier timings are missing.'
+    }
+    if ($HybridReflections -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX reflection depth hierarchy' } | Select-Object -First 1)) {
+        throw 'FidelityFX reflection hierarchy timings are missing.'
     }
     if ($data.FrameTimings | Where-Object {
         $_.display_width -ne $Width -or $_.display_height -ne $Height -or

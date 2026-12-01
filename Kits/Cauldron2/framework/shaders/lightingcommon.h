@@ -80,6 +80,9 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
     float3 viewVec = normalize(SceneInfo.CameraInfo.CameraPos.xyz - pixelInfo.pixelWorldPos.xyz);
 
     float3 color = float3(0.f, 0.f, 0.f);
+#if RT_SHADOW_MASK
+    bool usedDirectionalMask = false;
+#endif
 
     // Accumulate contribution from punctual lights
     for (int i = 0; i < LightInfo.LightCount; ++i)
@@ -87,14 +90,25 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
         float shadowFactor;
 #if RT_LIGHTING
         if (LightInfo.LightInfo[i].Type == 0)
+        {
+#if RT_SHADOW_MASK
+            if (usedDirectionalMask)
+                shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+                    LightInfo.LightInfo[i].DirectionRange.xyz);
+            else
+            {
 #if RT_SHADOW_DENOISER
-            shadowFactor = DenoisedShadow[pixelInfo.pixelCoordinates.xy].x;
-#elif RT_SHADOW_CLASSIFIER
-            shadowFactor = ReadShadowMask(pixelInfo.pixelCoordinates.xy);
+                shadowFactor = DenoisedShadow[pixelInfo.pixelCoordinates.xy].x;
+#else
+                shadowFactor = ReadShadowMask(pixelInfo.pixelCoordinates.xy);
+#endif
+                usedDirectionalMask = true;
+            }
 #else
             shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
                                                        LightInfo.LightInfo[i].DirectionRange.xyz);
 #endif
+        }
         else
 #endif
         if (pixelInfo.pixelCoordinates.z)
