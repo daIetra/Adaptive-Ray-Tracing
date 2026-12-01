@@ -67,7 +67,7 @@ namespace cauldron
 
         // Setup the window for the sample
         m_WindowRect = { 0, 0, (LONG)m_pFramework->m_Config.Width, (LONG)m_pFramework->m_Config.Height };
-        m_WindowStyle = WS_OVERLAPPEDWINDOW;
+        m_WindowStyle = m_pFramework->m_Config.BenchmarkRawTimings ? WS_POPUP : WS_OVERLAPPEDWINDOW;
         AdjustWindowRect(&m_WindowRect, m_WindowStyle, FALSE);
 
         // This makes sure that in a multi-monitor setup with different resolutions, get monitor info returns correct dimensions
@@ -280,6 +280,8 @@ namespace cauldron
 
     void FrameworkInternal::OnWindowMove()
     {
+        if (!m_WindowHandle || !GetFramework()->GetSwapChain())
+            return;
         HMONITOR currentMonitor = MonitorFromWindow(m_WindowHandle, MONITOR_DEFAULTTONEAREST);
         if (m_Monitor != currentMonitor && GetFramework()->GetSwapChain()->GetSwapChainDisplayMode() != DisplayMode::DISPLAYMODE_LDR)
         {
@@ -344,7 +346,14 @@ namespace cauldron
     int32_t FrameworkInternal::Run()
     {
         // Show the window if needed
-        ShowWindow(m_WindowHandle, m_CmdShow);
+        if (m_pFramework->m_Config.BenchmarkRawTimings)
+        {
+            ShowWindow(m_WindowHandle, SW_SHOWNOACTIVATE);
+            SetWindowPos(m_WindowHandle, nullptr, 0, 0, m_pFramework->m_Config.Width,
+                         m_pFramework->m_Config.Height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        else
+            ShowWindow(m_WindowHandle, m_CmdShow);
 
         // Init presentation mode
         m_PresentationMode = m_pFramework->m_Config.Fullscreen ? PRESENTATIONMODE_BORDERLESS_FULLSCREEN : PRESENTATIONMODE_WINDOWED;
@@ -392,7 +401,7 @@ namespace cauldron
             }
 
             // Only update if we aren't minimized and we aren't quitting
-            if (!m_pFramework->m_pImpl->m_Minimized && !m_pFramework->m_pImpl->m_Quitting)
+            if (msg.message != WM_QUIT && !m_pFramework->m_pImpl->m_Minimized && !m_pFramework->m_pImpl->m_Quitting)
             {
                 if (m_sendResizeEvent)
                 {

@@ -97,6 +97,7 @@ namespace cauldron
         VkDevice VKDevice() { return m_Device; }
         const VkPhysicalDevice VKPhysicalDevice() const { return m_PhysicalDevice; }
         VmaAllocator GetVmaAllocator() const { return m_VmaAllocator; }
+        bool SupportsMdlas() const { return m_MdlasEnabled; }
         VkSampler GetDefaultSampler() const { return m_DefaultSampler; }
         BufferAddressInfo GetDepthToColorCopyBuffer(VkDeviceSize size);
 
@@ -267,6 +268,7 @@ namespace cauldron
         PFN_vkCreateAccelerationStructureKHR        m_vkCreateAccelerationStructureKHR = nullptr;
         PFN_vkDestroyAccelerationStructureKHR       m_vkDestroyAccelerationStructureKHR = nullptr;
         PFN_vkGetAccelerationStructureDeviceAddressKHR m_vkGetAccelerationStructureDeviceAddressKHR = nullptr;
+        bool m_MdlasEnabled = false;
         PFN_vkCmdBuildAccelerationStructuresKHR     m_vkCmdBuildAccelerationStructuresKHR = nullptr;
 
         // hdr helpers

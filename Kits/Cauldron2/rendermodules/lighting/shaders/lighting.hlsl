@@ -77,6 +77,60 @@ float4 SamplePrefilteredCube(float3 reflection, float lod)
     return prefilteredCube.SampleLevel(samPrefilteredCube, reflection, lod);
 }
 
+#if RT_LIGHTING
+RaytracingAccelerationStructure LightingTlas : register(RT_TLAS_REGISTER);
+
+float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
+{
+    const float3 direction = normalize(towardLight);
+    if (dot(normal, direction) <= 0.0f)
+        return 1.0f;
+    RayDesc ray;
+    ray.Origin = position + normal * 0.008f;
+    ray.Direction = direction;
+    ray.TMin = 0.002f;
+    ray.TMax = 512.0f;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> query;
+    query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
+    while (query.Proceed()) {}
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
+}
+
+float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize)
+{
+    const float weight = saturate((smoothness - 0.62f) * 2.6f) * metallic;
+    if (weight <= 0.015f)
+        return 0.0f;
+    const float3 incident = normalize(position - SceneInfo.CameraInfo.CameraPos.xyz);
+    RayDesc ray;
+    ray.Origin = position + normal * 0.008f;
+    ray.Direction = reflect(incident, normal);
+    ray.TMin = 0.002f;
+    ray.TMax = 160.0f;
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
+    query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
+    while (query.Proceed()) {}
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return 0.0f;
+    const float3 hit = ray.Origin + ray.Direction * query.CommittedRayT();
+    const float4 clip = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(hit, 1));
+    if (clip.w <= 0.0f)
+        return 0.0f;
+    const float3 ndc = clip.xyz / clip.w;
+    const float2 hitUv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+    if (any(hitUv < 0.0f) || any(hitUv >= 1.0f))
+        return 0.0f;
+    const uint2 pixel = min(uint2(hitUv * renderSize), renderSize - 1);
+    const float rasterDepth = DepthTexture[pixel].x;
+    const float2 sampleNdc = (float2(pixel) + 0.5f) / renderSize * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix, float4(sampleNdc, rasterDepth, 1));
+    const float4 albedo = BaseColorAlphaTexture[pixel];
+    if (albedo.a == 0.0f || abs(world.w) < 1e-6f || length(world.xyz / world.w - hit) > 0.4f)
+        return 0.0f;
+    return albedo.rgb * weight * 0.25f;
+}
+#endif
+
 #define IBL_INDEX b2
 #include "lightingcommon.h"
 Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
@@ -99,6 +153,11 @@ float2 RescaleUVForUpscaler(float2 uv)
 [numthreads(NUM_THREAD_X, NUM_THREAD_Y, 1)]
 void MainCS(uint3 dtID : SV_DispatchThreadID)
 {
+#if RT_LIGHTING
+    const uint2 renderSize = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
+    if (any(dtID.xy >= renderSize))
+        return;
+#endif
     // Will return 0-1 based on pixel pos and current resolution setting
     float2 uv = GetUV(dtID.xy, 1.f / SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
 
@@ -123,7 +182,11 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
     pixelInfo.pixelAoRoughnessMetallic = AoRoughnessMetallicTexture[dtID.xy].rgb;
 
     // Depth
+#if RT_LIGHTING
+    float pixelDepth = DepthTexture[dtID.xy].x;
+#else
     float pixelDepth = DepthTexture.SampleLevel(SamPointClamp, uv, 0).x;
+#endif
 
     // Coordinates
     // Used by the PBRLighting function to determine when to use the screenspace shadow texture to shade the current pixel
@@ -141,6 +204,11 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
     // TODO: Check this and put it in a common libary if good
 
     float3 lightingColor = PBRLighting(pixelInfo, ShadowMapTextures); // Do the lighting
+#if RT_LIGHTING
+    lightingColor += VisibleRayReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+                                           1.0f - sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
+                                           pixelInfo.pixelAoRoughnessMetallic.b, renderSize);
+#endif
 
     ColorTarget[dtID.xy] = float4(lightingColor, 1.f);
 }

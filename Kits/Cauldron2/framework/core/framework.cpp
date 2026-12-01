@@ -455,7 +455,12 @@ namespace cauldron
 #pragma warning(disable:4996) // Avoid deprecation warning on std::localtime
             auto now = std::chrono::system_clock::now();
             auto in_time_t = std::chrono::system_clock::to_time_t(now);
-            fileName << '_' << std::put_time(std::localtime(&in_time_t), L"%Y-%m-%d-%H-%M-%S") << L".jpg";
+            fileName << '_' << std::put_time(std::localtime(&in_time_t), L"%Y-%m-%d-%H-%M-%S");
+#if defined(_VK)
+            fileName << (m_Config.BenchmarkRawTimings ? L".png" : L".jpg");
+#else
+            fileName << L".jpg";
+#endif
             outputPath.append(fileName.str());
 #pragma warning(pop)
 
@@ -610,6 +615,14 @@ namespace cauldron
                 outputData["RenderResolution"] = json::array({m_BenchmarkResolutionInfo.RenderWidth, m_BenchmarkResolutionInfo.RenderHeight});
                 outputData["Runtime"] = runtime;
                 outputData["AvgFPS"] = (double)m_PerfFrameCount / runtime;
+                if (!m_BenchmarkRawFrames.empty())
+                {
+                    double wallMs = 0.0;
+                    for (const auto& frame : m_BenchmarkRawFrames)
+                        wallMs += frame["wall_ms"].get<double>();
+                    outputData["AvgFPS"] = 1000.0 * m_BenchmarkRawFrames.size() / wallMs;
+                    outputData["FrameTimings"] = std::move(m_BenchmarkRawFrames);
+                }
 
                 auto buildLabelJson = [GetMs, this](const PerfStats& ps) -> json {
                     return json::object({
@@ -856,6 +869,10 @@ namespace cauldron
         m_Config.OverrideSceneSamplers = configData.value("OverrideSceneSamplers", m_Config.OverrideSceneSamplers);
         m_Config.TakeScreenshot        = configData.value("Screenshot", m_Config.TakeScreenshot);
         m_Config.BuildRayTracingAccelerationStructure = configData.value("BuildRayTracingAccelerationStructure", m_Config.BuildRayTracingAccelerationStructure);
+        m_Config.RayTracingLayout = configData.value("RayTracingLayout", m_Config.RayTracingLayout);
+        m_Config.BenchmarkRawTimings = configData.value("BenchmarkRawTimings", m_Config.BenchmarkRawTimings);
+        m_Config.BenchmarkCameraMotion = configData.value("BenchmarkCameraMotion", m_Config.BenchmarkCameraMotion);
+        m_Config.BenchmarkFixedDelta = configData.value("BenchmarkFixedDelta", m_Config.BenchmarkFixedDelta);
 
         m_Config.NoParticles           = configData.value("NoParticles", m_Config.NoParticles);
         m_Config.NoParticleVariance    = configData.value("NoParticleVariance", m_Config.NoParticleVariance);
@@ -1197,6 +1214,7 @@ namespace cauldron
         m_Config.InvertedDepth         = true;
         m_Config.OverrideSceneSamplers = true;
         m_Config.BuildRayTracingAccelerationStructure = false;
+        m_Config.RayTracingLayout = "classic";
 
         // Perf defaults
         m_Config.BenchmarkAppend       = false;
@@ -1498,9 +1516,8 @@ namespace cauldron
                     continue;
                 }
 
-                // Force FPS limiting on (GPU) when doing benchmarking
-                m_Config.LimitFPS = true;
-                m_Config.GPULimitFPS = true;
+                m_Config.LimitFPS = !m_Config.BenchmarkRawTimings;
+                m_Config.GPULimitFPS = !m_Config.BenchmarkRawTimings;
                 m_Config.LimitedFrameRate = 60;
 
                 // cycle through all the options until we hit the next core command line option or end of arguments
@@ -1759,7 +1776,8 @@ namespace cauldron
         m_pProfiler->BeginCPUFrame();
 
         static bool loggedLoadingTime = false;
-        if (!loggedLoadingTime && !m_pContentManager->IsCurrentlyLoading())
+        const bool contentReady = !m_pContentManager->IsCurrentlyLoading();
+        if (!loggedLoadingTime && contentReady)
         {
             // Log the time it took to load
             double loadDelta = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now() - m_LoadingStartTime).count() / 1000.0;
@@ -1769,7 +1787,7 @@ namespace cauldron
 
         if (m_Config.EnableBenchmark)
         {
-            if (!m_pContentManager->IsCurrentlyLoading())
+            if (contentReady)
             {
                 if (m_PerfFrameCount == 0)
                 {
@@ -1794,6 +1812,42 @@ namespace cauldron
                     // Get timings from last frame
                     const std::vector<TimingInfo>& cpuTimings = m_pProfiler->GetCPUTimings();
                     const std::vector<TimingInfo>& gpuTimings = m_pProfiler->GetGPUTimings();
+                    if (m_Config.BenchmarkRawTimings && ++m_BenchmarkReadyFrames > 30 &&
+                        m_BenchmarkRawFrames.size() < m_Config.BenchmarkFrameDuration &&
+                        !cpuTimings.empty() && !gpuTimings.empty())
+                    {
+                        const auto span = [](const std::vector<TimingInfo>& timings) {
+                            auto start = timings.front().StartTime;
+                            auto end = timings.front().EndTime;
+                            for (const auto& timer : timings)
+                            {
+                                start = (std::min)(start, timer.StartTime);
+                                end = (std::max)(end, timer.EndTime);
+                            }
+                            return (end - start).count() * 1.0e-6;
+                        };
+                        json gpuPasses = json::object();
+                        for (const auto& timing : gpuTimings)
+                        {
+                            const auto key = WStringToString(timing.Label);
+                            gpuPasses[key] = gpuPasses.value(key, 0.0) + timing.GetDuration().count() * 1.0e-6;
+                        }
+                        LocalVideoMemoryInfo memory{};
+                        m_pDevice->QueryLocalVideoMemoryInfo(memory);
+                        double selectionMs = 0.0;
+                        for (const auto& timing : cpuTimings)
+                            if (timing.Label == L"RT layout selection and submission")
+                                selectionMs += timing.GetDuration().count() * 1.0e-6;
+                        m_BenchmarkRawFrames.push_back({
+                            {"frame", m_FrameID}, {"simulation_frame", m_BenchmarkSimulationFrame},
+                            {"wall_ms", m_BenchmarkWallDelta * 1000.0},
+                            {"cpu_span_ms", span(cpuTimings)}, {"gpu_span_ms", span(gpuTimings)},
+                            {"display_width", m_ResolutionInfo.DisplayWidth}, {"display_height", m_ResolutionInfo.DisplayHeight},
+                            {"render_width", m_ResolutionInfo.RenderWidth}, {"render_height", m_ResolutionInfo.RenderHeight},
+                            {"vram_bytes", memory.CurrentUsage}, {"gpu_pass_ms", std::move(gpuPasses)},
+                            {"layout_cpu_ms", selectionMs}
+                        });
+                    }
 
                     // aggregate stats
                     if (m_CpuPerfStats.size() != cpuTimings.size() || m_GpuPerfStats.size() != gpuTimings.size())
@@ -1864,7 +1918,14 @@ namespace cauldron
 
         // Update frame time (so that it is in seconds)
         std::chrono::time_point<std::chrono::system_clock> now = std::chrono::system_clock::now();
-        m_DeltaTime = std::chrono::duration<double, std::milli>(now - m_LastFrameTime).count() / 1000.0;
+        m_BenchmarkWallDelta = std::chrono::duration<double, std::milli>(now - m_LastFrameTime).count() / 1000.0;
+        m_DeltaTime = m_BenchmarkWallDelta;
+        if (m_Config.EnableBenchmark && m_Config.BenchmarkFixedDelta > 0.0)
+        {
+            m_DeltaTime = contentReady ? m_Config.BenchmarkFixedDelta : 0.0;
+            if (contentReady)
+                ++m_BenchmarkSimulationFrame;
+        }
         m_LastFrameTime = now;
 
 #if defined(_DX12)
@@ -1962,7 +2023,8 @@ namespace cauldron
         // Stop running if the perf dump timer ran out
         // If no timer is set, the stop time is UINT32_MAX, which should be high enough to not occur with normal operation
         // (it would take 50 days at 1000 FPS)
-        if (m_PerfFrameCount == m_Config.BenchmarkFrameDuration)
+        const auto measured = m_Config.BenchmarkRawTimings ? static_cast<int64_t>(m_BenchmarkRawFrames.size()) : m_PerfFrameCount;
+        if (measured == m_Config.BenchmarkFrameDuration)
         {
             m_StopTime = std::chrono::steady_clock::now();
 

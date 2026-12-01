@@ -83,6 +83,12 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
     for (int i = 0; i < LightInfo.LightCount; ++i)
     {
         float shadowFactor;
+#if RT_LIGHTING
+        if (LightInfo.LightInfo[i].Type == 0)
+            shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
+                                                       LightInfo.LightInfo[i].DirectionRange.xyz);
+        else
+#endif
         if (pixelInfo.pixelCoordinates.z)
             // Use screenSpaceShadowTexture, stored at index 0
             shadowFactor = CalcShadows(pixelInfo.pixelCoordinates.xy, ShadowMapTextures[0]);

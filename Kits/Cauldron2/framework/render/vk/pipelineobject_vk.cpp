@@ -25,6 +25,7 @@
 #include "pipelinedesc_vk.h"
 #include "pipelineobject_vk.h"
 #include "rootsignature_vk.h"
+#include "vk_amdx_multi_level_acceleration_structure.h"
 
 #include "../shaderbuilder.h"
 #include "../../core/framework.h"
@@ -361,7 +362,12 @@ namespace cauldron
 
         VkComputePipelineCreateInfo pipelineInfo = {};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-        pipelineInfo.pNext = nullptr;
+        VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+        if (pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
+        {
+            flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX;
+            pipelineInfo.pNext = &flags2;
+        }
         pipelineInfo.flags = 0;
         pipelineInfo.stage = pipelineShaders.m_Shaders[0];
         pipelineInfo.layout = m_PipelineLayout;

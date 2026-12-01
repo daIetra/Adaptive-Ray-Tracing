@@ -27,6 +27,7 @@
 #include "../rtresources.h"
 
 #include <vulkan/vulkan.h>
+#include <memory>
 
 namespace cauldron
 {
@@ -40,6 +41,7 @@ namespace cauldron
         void Build(cauldron::CommandList* pCmdList) override;
         void InitBufferResources() override;
         void AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions) override;
+        VkDeviceAddress GetAddress() const { return m_Address; }
 
     private:
         friend class BLAS;
@@ -54,6 +56,7 @@ namespace cauldron
 
         VkAccelerationStructureBuildGeometryInfoKHR           m_VKRTAccelStructInputs = {};
         VkAccelerationStructureKHR                            m_VKBLAS                = VK_NULL_HANDLE;
+        VkDeviceAddress                                       m_Address               = 0;
     };
 
     class TLASInternal final : public TLAS
@@ -62,28 +65,43 @@ namespace cauldron
         void Reset() { m_VKInstances.clear(); };
         void Build(cauldron::CommandList* pCmdList)            override;
         void AddInstance(const BLAS* pBlas, const Mat4& transform, const uint32_t instanceID) override;
+        void AddInstance(VkAccelerationStructureInstanceKHR instance) { m_VKInstances.push_back(instance); }
+        void RequireRebuild() { m_ForceRebuild = true; }
         const VkAccelerationStructureKHR& GetHandle() const { return m_VKTLAS; };
+        bool IsBuilt() const { return m_Built; }
+        uint64_t ResultBytes() const { return m_ResultBytes; }
 
     private:
         friend class TLAS;
         TLASInternal();
         virtual ~TLASInternal();
+        void Reserve(uint32_t count);
 
     private:
         std::vector<VkAccelerationStructureInstanceKHR> m_VKInstances     = {};
+        std::vector<VkAccelerationStructureInstanceKHR> m_PreviousInstances;
         VkAccelerationStructureKHR                      m_VKTLAS          = VK_NULL_HANDLE;
         Buffer*                                         m_pInstanceBuffer = nullptr;
+        bool                                            m_Built = false;
+        bool                                            m_ForceRebuild = false;
+        uint32_t                                        m_Capacity = 0;
+        uint64_t                                        m_ResultBytes = 0;
     };
 
     class ASManagerInternal final : public ASManager
     {
     public:
         void Update(cauldron::CommandList* pCmdList) override;
+        void InvalidateGroupingCache() override;
 
     private:
         friend class ASManager;
         ASManagerInternal();
         virtual ~ASManagerInternal();
+        struct MdlasCache;
+        std::unique_ptr<MdlasCache> m_Mdlas;
+        std::unique_ptr<TLAS> m_ClassicTlas;
+        std::unique_ptr<TLAS> m_SwitchPackedTlas;
 
     };
 

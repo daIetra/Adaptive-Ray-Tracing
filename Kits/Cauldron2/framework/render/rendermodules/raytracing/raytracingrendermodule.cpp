@@ -106,6 +106,14 @@ void RayTracingRenderModule::OnNewContentLoaded(ContentBlock* pContentBlock)
 
 }
 
-void RayTracingRenderModule::OnContentUnloaded(ContentBlock*)
+void RayTracingRenderModule::OnContentUnloaded(ContentBlock* content)
 {
+    std::lock_guard<std::mutex> lock(m_CriticalSection);
+    GetScene()->GetASManager()->InvalidateGroupingCache();
+    for (const auto* entity : content->EntityDataBlocks)
+    {
+        m_RTAnimatedMeshes.erase(std::remove_if(m_RTAnimatedMeshes.begin(), m_RTAnimatedMeshes.end(),
+            [entity](const RTAnimatedMeshes& mesh) { return mesh.pMeshComponent->GetOwner() == entity->pEntity; }),
+            m_RTAnimatedMeshes.end());
+    }
 }

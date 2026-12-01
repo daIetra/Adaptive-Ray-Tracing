@@ -32,6 +32,12 @@
 #include "../../framework/core/uimanager.h"
 #include "../../framework/shaders/surfacerendercommon.h"
 #include "../../framework/render/rasterview.h"
+#include "../../framework/render/device.h"
+#include "../../framework/render/profiler.h"
+#if defined(_VK)
+#include "../../framework/render/vk/pipelinedesc_vk.h"
+#include "../../framework/render/vk/rtresources_vk.h"
+#endif
 
 using namespace cauldron;
 using namespace std::experimental;
@@ -39,8 +45,12 @@ using namespace std::experimental;
 constexpr uint32_t g_NumThreadX = 8;
 constexpr uint32_t g_NumThreadY = 8;
 
-void LightingRenderModule::Init(const json&)
+void LightingRenderModule::Init([[maybe_unused]] const json& initData)
 {
+#if defined(_VK)
+    m_RayTracedShadows = initData.is_object() && initData.value("RayTracedShadows", false) &&
+                        GetConfig()->BuildRayTracingAccelerationStructure && GetDevice()->FeatureSupported(DeviceFeature::RT_1_1);
+#endif
     // Init resources
     m_pDiffuseTexture = GetFramework()->GetRenderTexture(L"GBufferAlbedoRT");
     m_pNormalTexture = GetFramework()->GetRenderTexture(L"GBufferNormalRT");
@@ -60,6 +70,8 @@ void LightingRenderModule::Init(const json&)
     signatureDesc.AddTextureSRVSet(5, ShaderBindStage::Compute, 1); // irradianceCube
     signatureDesc.AddTextureSRVSet(6, ShaderBindStage::Compute, 1); // prefilteredCube
     signatureDesc.AddTextureSRVSet(7, ShaderBindStage::Compute, MAX_SHADOW_MAP_TEXTURES_COUNT); // shadow maps
+    if (m_RayTracedShadows)
+        signatureDesc.AddRTAccelerationStructureSet(7 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
     signatureDesc.AddTextureUAVSet(0, ShaderBindStage::Compute, 1);  // ColorTarget output
 
     SamplerDesc pointSampler; // default is enough
@@ -115,10 +127,19 @@ void LightingRenderModule::Init(const json&)
     defineList.emplace(L"NUM_THREAD_X", std::to_wstring(g_NumThreadX));
     defineList.emplace(L"NUM_THREAD_Y", std::to_wstring(g_NumThreadY));
     defineList.emplace(L"DEF_SSAO", std::to_wstring(1));
+    if (m_RayTracedShadows)
+    {
+        defineList.emplace(L"RT_LIGHTING", L"1");
+        defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
+#if defined(_VK)
+        psoDesc.GetImpl()->m_AllowMdlas = true;
+#endif
+    }
 
     // Setup the shaders to build on the pipeline object
     std::wstring shaderPath = L"lighting.hlsl";
-    ShaderBuildDesc computeDesc = ShaderBuildDesc::Compute(shaderPath.c_str(), L"MainCS", ShaderModel::SM6_0, &defineList);
+    ShaderBuildDesc computeDesc = ShaderBuildDesc::Compute(shaderPath.c_str(), L"MainCS",
+        m_RayTracedShadows ? ShaderModel::SM6_5 : ShaderModel::SM6_0, &defineList);
     psoDesc.AddShaderDesc(computeDesc);
 
     m_pPipelineObj = PipelineObject::CreatePipelineObject(L"LightingRenderModule_PipelineObj", psoDesc);
@@ -170,6 +191,17 @@ LightingRenderModule::~LightingRenderModule()
 
 void LightingRenderModule::Execute(double, CommandList* pCmdList)
 {
+#if defined(_VK)
+    if (m_RayTracedShadows)
+    {
+        const auto* tlas = GetScene()->GetASManager()->GetTLAS();
+        const auto* nativeTlas = static_cast<const TLASInternal*>(tlas);
+        if (!nativeTlas->IsBuilt())
+            return;
+        // Per-frame texture writes rotate the Vulkan descriptor set. Update the TLAS in that set too.
+        m_pParameters->SetAccelerationStructure(tlas, 7 + MAX_SHADOW_MAP_TEXTURES_COUNT);
+    }
+#endif
     if(GetScene()->GetBRDFLutTexture())
     {
         m_pParameters->SetTextureSRV(GetScene()->GetBRDFLutTexture(), ViewDimension::Texture2D, 4);
@@ -260,7 +292,10 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
 
     const uint32_t numGroupX = DivideRoundingUp(dispatchWidth, g_NumThreadX);
     const uint32_t numGroupY = DivideRoundingUp(dispatchHeight, g_NumThreadY);
-    Dispatch(pCmdList, numGroupX, numGroupY, 1);
+    {
+        GPUScopedProfileCapture lighting(pCmdList, m_RayTracedShadows ? L"RT lighting dispatch" : L"Raster lighting dispatch");
+        Dispatch(pCmdList, numGroupX, numGroupY, 1);
+    }
 
     // Render modules expect resources coming in/going out to be in a shader read state
     auto barrier = Barrier::Transition(m_pRenderTarget->GetResource(), ResourceState::UnorderedAccess, ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource);

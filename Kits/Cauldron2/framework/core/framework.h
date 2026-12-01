@@ -182,6 +182,7 @@ namespace cauldron
 
         // Acceleration Structure
         bool BuildRayTracingAccelerationStructure : 1;
+        std::string RayTracingLayout;
 
         // For automation support
         bool NoParticles : 1;
@@ -248,6 +249,9 @@ namespace cauldron
         uint32_t                      BenchmarkFrameDuration = static_cast<uint32_t>(-1);
         std::wstring                  BenchmarkPath = L"";
         float                         BenchmarkDeviationFilterFactor = 1.0f;
+        bool                          BenchmarkRawTimings = false;
+        bool                          BenchmarkCameraMotion = false;
+        double                        BenchmarkFixedDelta = 0.0;
 
         std::vector<std::pair<std::wstring, std::wstring>> BenchmarkPermutationOptions = {};
 
@@ -679,6 +683,7 @@ namespace cauldron
          * @brief   Gets the current frame ID.
          */
         uint64_t GetFrameID() const { return m_FrameID; }
+        uint32_t GetBenchmarkSimulationFrame() const { return m_BenchmarkSimulationFrame; }
 
         /**
          * @brief   Query whether the sample is currently running.
@@ -815,6 +820,10 @@ namespace cauldron
         std::chrono::time_point<std::chrono::system_clock> m_LoadingStartTime;
         std::chrono::time_point<std::chrono::system_clock> m_LastFrameTime;
         double                  m_DeltaTime = 0.0;
+        double                  m_BenchmarkWallDelta = 0.0;
+        uint32_t                m_BenchmarkReadyFrames = 0;
+        uint32_t                m_BenchmarkSimulationFrame = 0;
+        json                    m_BenchmarkRawFrames = json::array();
         uint64_t                m_FrameID   = static_cast<uint64_t>(-1); // Start at -1 so that the first frame is 0 (as we increment on begin frame)
         CommandList*            m_pCmdListForFrame = nullptr;            // Valid between Begin/EndFrame only
 

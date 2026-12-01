@@ -690,7 +690,30 @@ namespace cauldron
         void* pData = nullptr;
         res = vmaMapMemory(pDevice->GetVmaAllocator(), allocation, &pData);
         CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS, L"Unable to map buffer for dumping swapchain");
-        stbi_write_jpg(WStringToString(filePath.c_str()).c_str(), (int)swapchainImageInfo.extent.width, (int)swapchainImageInfo.extent.height, 4, pData, 100);
+        vmaInvalidateAllocation(pDevice->GetVmaAllocator(), allocation, 0, VK_WHOLE_SIZE);
+        VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        VkSubresourceLayout linear{};
+        vkGetImageSubresourceLayout(pDevice->VKDevice(), image, &subresource, &linear);
+        const auto format = swapchainImageInfo.format;
+        const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+        const auto width = swapchainImageInfo.extent.width;
+        const auto height = swapchainImageInfo.extent.height;
+        const auto* src = static_cast<const uint8_t*>(pData) + linear.offset;
+        std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const auto* pixel = src + y * linear.rowPitch + 4 * x;
+                auto* out = rgb.data() + (static_cast<size_t>(y) * width + x) * 3;
+                out[0] = pixel[bgra ? 2 : 0];
+                out[1] = pixel[1];
+                out[2] = pixel[bgra ? 0 : 2];
+            }
+        const auto fileName = WStringToString(filePath.c_str());
+        if (filePath.extension() == L".png")
+            stbi_write_png(fileName.c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), static_cast<int>(3 * width));
+        else
+            stbi_write_jpg(fileName.c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), 100);
         vmaUnmapMemory(pDevice->GetVmaAllocator(), allocation);
 
         // Destroy resources

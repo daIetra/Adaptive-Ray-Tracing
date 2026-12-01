@@ -28,6 +28,7 @@
 #include "buffer_vk.h"
 #include "commandlist_vk.h"
 #include "device_vk.h"
+#include "vk_amdx_multi_level_acceleration_structure.h"
 #include "profiler_vk.h"
 #include "sampler_vk.h"
 #include "swapchain_vk.h"
@@ -830,6 +831,15 @@ namespace cauldron
         // for SM 6.5
         VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = {};
         deviceCreator.TryAddExtensionFeature(VK_KHR_RAY_QUERY_EXTENSION_NAME, &rayQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
+        VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{};
+        VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX mdlas{};
+        if (pConfig->BuildRayTracingAccelerationStructure &&
+            deviceCreator.TryAddExtensionFeature(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &maintenance5,
+                                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR))
+        {
+            deviceCreator.TryAddExtensionFeature(VK_AMDX_MULTI_LEVEL_ACCELERATION_STRUCTURE_EXTENSION_NAME, &mdlas,
+                                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX);
+        }
 
         VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures = {};
         deviceCreator.TryAddExtensionFeature(VK_EXT_MESH_SHADER_EXTENSION_NAME, &meshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
@@ -962,6 +972,13 @@ namespace cauldron
         // for SM 6.3
         if (accelerationStructureFeatures.accelerationStructure == VK_TRUE)
             deviceCreator.AppendNextFeature(&accelerationStructureFeatures);
+        m_MdlasEnabled = mdlas.multiLevelAccelerationStructure && maintenance5.maintenance5 &&
+                         accelerationStructureFeatures.accelerationStructure && rayQueryFeatures.rayQuery;
+        if (m_MdlasEnabled)
+        {
+            deviceCreator.AppendNextFeature(&maintenance5);
+            deviceCreator.AppendNextFeature(&mdlas);
+        }
 
         if (rayTracingPipelinesFeatures.rayTracingPipeline == VK_TRUE && vulkan12Features.bufferDeviceAddress == VK_TRUE)
         {
@@ -2118,7 +2135,7 @@ namespace cauldron
             
         // VK_SUBOPTIMAL_KHR can be sent on success
         // is VK_ERROR_OUT_OF_DATE_KHR acceptable?
-        CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR, L"Failed to present");
+        CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR, L"Failed to present (VkResult %d)", res);
 
         return m_LatestSemaphoreValue;
     }

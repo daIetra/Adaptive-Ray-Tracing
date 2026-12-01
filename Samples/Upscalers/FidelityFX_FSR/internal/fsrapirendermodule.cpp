@@ -226,6 +226,10 @@ void FSRRenderModule::Init([[maybe_unused]] const json& initData)
     const bool disableFrameGeneration = initData.is_object() && initData.value("DisableFrameGeneration", false);
     if (initData.is_object() && initData.value("NativeResolution", false))
         m_UiUpscaleMethod = Upscaler_Native;
+    if (initData.is_object() && initData.value("FsrNativeAA", false))
+        m_CurScale = m_ScalePreset = FSRScalePreset::NativeAA;
+    if (initData.is_object() && initData.value("FsrDisableSharpening", false))
+        m_RCASSharpen = false;
 
     m_FrameInterpolationAvailable = !disableFrameGeneration && pPresentQueue->queue != VK_NULL_HANDLE
                                     && pImageAcquireQueue->queue != VK_NULL_HANDLE;
@@ -352,8 +356,10 @@ void FSRRenderModule::EnableModule(bool enabled)
         {
             // Set the jitter callback to use
             CameraJitterCallback jitterCallback = [this](Vec2& values) {
-                // Increment jitter index for frame
-                ++m_JitterIndex;
+                if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkFixedDelta > 0.0)
+                    m_JitterIndex = static_cast<int32_t>(GetFramework()->GetBenchmarkSimulationFrame());
+                else
+                    ++m_JitterIndex;
 
                 // Update FSR jitter for built in TAA
                 const ResolutionInfo& resInfo = GetFramework()->GetResolutionInfo();
@@ -1695,6 +1701,8 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
         dispatchUpscale.motionVectorScale.x = resInfo.fRenderWidth();
         dispatchUpscale.motionVectorScale.y = resInfo.fRenderHeight();
         dispatchUpscale.reset = m_ResetUpscale || GetScene()->GetCurrentCamera()->WasCameraReset();
+        if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkFixedDelta > 0.0)
+            dispatchUpscale.reset |= GetFramework()->GetBenchmarkSimulationFrame() <= 1;
         dispatchUpscale.enableSharpening = m_RCASSharpen;
         dispatchUpscale.sharpness = m_Sharpness;
 

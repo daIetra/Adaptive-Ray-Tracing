@@ -1,0 +1,80 @@
+param(
+    [Parameter(Mandatory)][string]$Output,
+    [ValidateSet('classic','native','adaptive','switch')][string]$Layout = 'classic',
+    [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
+    [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
+    [string[]]$Scene, [string]$Camera, [switch]$Motion,
+    [string]$BinaryDir = "$PSScriptRoot/x64/Release"
+)
+
+$ErrorActionPreference = 'Stop'
+$bin = (Resolve-Path -LiteralPath $BinaryDir).Path
+$out = New-Item -ItemType Directory -Path $Output
+$config = Join-Path $bin 'configs/fsrapiconfig.json'
+$original = [IO.File]::ReadAllBytes($config)
+$setup = [Text.Encoding]::UTF8.GetString($original) | ConvertFrom-Json -AsHashtable
+$options = $setup['FidelityFX FSR FFXAPI']
+$options.BuildRayTracingAccelerationStructure = $true
+$options.RayTracingLayout = $Layout
+$options.BenchmarkRawTimings = $true
+if (!$options.Contains('Presentation')) { $options.Presentation = @{} }
+$options.Presentation.Vsync = $false
+$options.RenderModuleOverrides.LightingRenderModule = @{ RayTracedShadows = $true }
+$options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
+$options.RenderModuleOverrides.FSRApiRenderModule.NativeResolution = !($Fsr -or $FsrNativeAA)
+$options.RenderModuleOverrides.FSRApiRenderModule.FsrNativeAA = [bool]$FsrNativeAA
+$options.RenderModuleOverrides.FSRApiRenderModule.FsrDisableSharpening = [bool]$FsrNoSharpening
+if ($Motion) {
+    $options.BenchmarkFixedDelta = 1.0 / 60.0
+    $options.BenchmarkCameraMotion = $true
+}
+if ($Scene) {
+    $options.NoParticles = $true
+    $options.Content.Scenes = @($Scene | ForEach-Object {
+        [IO.Path]::GetRelativePath($bin, (Resolve-Path -LiteralPath $_).Path)
+    })
+    $options.Content.Camera = $Camera
+}
+$settings = $setup | ConvertTo-Json -Depth 40
+$settings | Set-Content (Join-Path $out 'settings.json') -Encoding utf8
+$previousLayerFilter = $env:VK_LOADER_LAYERS_DISABLE
+$env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+try {
+    $settings | Set-Content -LiteralPath $config -Encoding utf8
+    $arguments = "-resolution $Width $Height -benchmark duration=$Frames path=`"$($out.FullName)`" json"
+    if ($Capture) { $arguments = "-screenshot $arguments" }
+    $p = Start-Process -FilePath "$bin/FidelityFX_FSR.exe" -WorkingDirectory $bin -WindowStyle Normal -PassThru `
+        -ArgumentList $arguments -RedirectStandardOutput (Join-Path $out 'stdout.txt') `
+        -RedirectStandardError (Join-Path $out 'stderr.txt')
+    if (!$p.WaitForExit(150000)) {
+        Stop-Process -InputObject $p
+        throw "Cauldron benchmark timed out (PID $($p.Id))."
+    }
+    if ($p.ExitCode -ne 0) { throw "Cauldron benchmark exited with code $($p.ExitCode)." }
+    $result = Get-ChildItem -LiteralPath $out.FullName -File -Filter '*perf*.json'
+    if (!$result) { throw 'Cauldron did not export a benchmark.' }
+    $data = Get-Content -LiteralPath $result.FullName -Raw | ConvertFrom-Json
+    if ($data.DisplayResolution[0] -ne $Width -or $data.DisplayResolution[1] -ne $Height) {
+        throw "Unexpected display resolution $($data.DisplayResolution -join 'x')."
+    }
+    if ($data.FrameTimings.Count -ne $Frames -or !$data.FrameTimings[0].gpu_pass_ms.'RT lighting dispatch') {
+        throw 'Cauldron did not export the requested ray-query benchmark frames.'
+    }
+    if ($data.FrameTimings | Where-Object {
+        $_.display_width -ne $Width -or $_.display_height -ne $Height -or
+        $_.render_width -ne $data.RenderResolution[0] -or $_.render_height -ne $data.RenderResolution[1]
+    } | Select-Object -First 1) {
+        throw 'The render or display resolution changed during the measured frames.'
+    }
+    if ($Capture) {
+        $captureFile = Get-ChildItem -LiteralPath $out.FullName -File -Filter '*.png'
+        if (@($captureFile).Count -ne 1 -or $captureFile.Name -notlike "*_${Width}x${Height}_*.png") {
+            throw 'The requested full-resolution PNG was not exported.'
+        }
+    }
+    $data | Select-Object GPU,DriverVersion,DisplayResolution,RenderResolution,AvgFPS | ConvertTo-Json -Compress
+} finally {
+    $env:VK_LOADER_LAYERS_DISABLE = $previousLayerFilter
+    [IO.File]::WriteAllBytes($config, $original)
+    if (Test-Path -LiteralPath "$bin/Cauldron.log") { Copy-Item -LiteralPath "$bin/Cauldron.log" -Destination $out.FullName }
+}

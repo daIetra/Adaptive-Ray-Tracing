@@ -38,6 +38,7 @@
 namespace cauldron
 {
     class Mesh;
+    class Entity;
     class CommandList;
     struct VertexBufferInformation;
 
@@ -162,6 +163,7 @@ namespace cauldron
         const Mesh* Mesh = nullptr;         ///< A mesh instance.
         const Mat4& Transform;              ///< The mesh instance's transform.
         const BLAS* AnimatedBlas = nullptr; ///< A pointer to the animated Blas
+        const Entity* Group = nullptr;
     };
 
     /**
@@ -190,6 +192,7 @@ namespace cauldron
          * @brief   Updates all managed <c><i>ASInstance</i></c>s and build the top level acceleration structure.
          */
         virtual void Update(CommandList* pCmdList) = 0;
+        virtual void InvalidateGroupingCache() {}
 
         /**
          * @brief   Returns the top level acceleration structure.
@@ -199,7 +202,8 @@ namespace cauldron
         /**
          * @brief   Pushes a new <c><i>ASInstance</i></c> for a <c><i>Mesh</i></c> to the managed list of instances.
          */
-        void PushInstance(const Mesh* pMesh, const Mat4& transform, const BLAS* animatedBlas = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas}); }
+        void PushInstance(const Mesh* pMesh, const Mat4& transform, const BLAS* animatedBlas = nullptr,
+                          const Entity* group = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas, group}); }
 
     private:
         NO_COPY(ASManager)

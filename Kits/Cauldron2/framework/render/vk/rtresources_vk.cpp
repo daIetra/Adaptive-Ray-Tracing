@@ -27,12 +27,63 @@
 #include "gpuresource_vk.h"
 #include "profiler_vk.h"
 #include "rtresources_vk.h"
+#include "vk_amdx_multi_level_acceleration_structure.h"
 
 #include "../../core/components/meshcomponent.h"
 #include "../../core/framework.h"
+#include "../../core/scene.h"
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace cauldron
 {
+    namespace
+    {
+        using Instance = VkAccelerationStructureInstanceKHR;
+
+        Instance MakeInstance(const Mat4& transform, VkDeviceAddress address, uint32_t id)
+        {
+            Instance instance{};
+            memcpy(&instance.transform, math::toFloatPtr(math::transpose(transform)), sizeof(instance.transform));
+            instance.mask = 0xff;
+            instance.instanceCustomIndex = id;
+            instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            instance.accelerationStructureReference = address;
+            return instance;
+        }
+
+        void AsBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags srcAccess,
+                       VkPipelineStageFlags dst, VkAccessFlags dstAccess)
+        {
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess};
+            vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        }
+
+        void UploadInstances(VkCommandBuffer cmd, const Buffer* buffer, const std::vector<Instance>& instances)
+        {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(instances.data());
+            const size_t size = instances.size() * sizeof(Instance);
+            for (size_t offset = 0; offset < size; offset += 65536)
+                vkCmdUpdateBuffer(cmd, buffer->GetResource()->GetImpl()->GetBuffer(), offset,
+                                  std::min<size_t>(65536, size - offset), bytes + offset);
+            AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT);
+        }
+
+        VkAccelerationStructureGeometryKHR InstanceGeometry(const Buffer* input)
+        {
+            VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+            geometry.geometry.instances.data.deviceAddress = input->GetResource()->GetImpl()->GetDeviceAddress();
+            return geometry;
+        }
+    }
+
     Buffer* CreateScratchBuffer(uint64_t size, const std::wstring& name)
     {
         BufferDesc bufferDesc;
@@ -73,8 +124,18 @@ namespace cauldron
     void BLASInternal::Build(cauldron::CommandList* pCmdList)
     {
         VkAccelerationStructureBuildRangeInfoKHR* blasRanges[] = {m_VKRTBuildRangeInfos.data()};
-
-        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(pCmdList->GetImpl()->VKCmdBuffer(), 1, &m_VKRTAccelStructInputs, blasRanges);
+        const VkCommandBuffer cmd = pCmdList->GetImpl()->VKCmdBuffer();
+        AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                      VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                  VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                      VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &m_VKRTAccelStructInputs, blasRanges);
+        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                  VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
     }
 
     void BLASInternal::AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions)
@@ -175,6 +236,9 @@ namespace cauldron
         desc.type   = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
         pDevice->GetCreateAccelerationStructureKHR()(pDevice->VKDevice(), &desc, nullptr, &m_VKBLAS);
+        VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        address.accelerationStructure = m_VKBLAS;
+        m_Address = pDevice->GetGetAccelerationStructureDeviceAddressKHR()(pDevice->VKDevice(), &address);
 
         m_VKRTAccelStructInputs.dstAccelerationStructure  = m_VKBLAS;
         m_VKRTAccelStructInputs.scratchData.deviceAddress = m_pScratchBuffer->GetResource()->GetImpl()->GetDeviceAddress();
@@ -191,29 +255,53 @@ namespace cauldron
     TLASInternal::TLASInternal() : 
         TLAS()
     {
-        m_pScratchBuffer = CreateScratchBuffer(TOTAL_TLAS_SCRATCH_SIZE, L"AS::TLAS_ScratchBuffer");
-        m_pBackingBuffer = CreateASBuffer(TOTAL_TLAS_SIZE, L"AS::TLAS_BackingResource");
+        Reserve(1);
+    }
 
-        // Create AS Handle
-        VkAccelerationStructureCreateInfoKHR desc{};
-        desc.sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
-        desc.pNext  = nullptr;
+    void TLASInternal::Reserve(uint32_t count)
+    {
+        if (count <= m_Capacity)
+            return;
+        CauldronAssert(ASSERT_CRITICAL, count <= MAX_INSTANCES, L"TLAS instance capacity exceeded");
+        uint32_t capacity = 1;
+        while (capacity < count)
+            capacity *= 2;
+        DeviceInternal* device = GetDevice()->GetImpl();
+        if (m_VKTLAS)
+        {
+            GetDevice()->FlushAllCommandQueues();
+            device->GetDestroyAccelerationStructureKHR()(device->VKDevice(), m_VKTLAS, nullptr);
+            m_VKTLAS = VK_NULL_HANDLE;
+            delete m_pInstanceBuffer;
+            delete m_pScratchBuffer;
+            delete m_pBackingBuffer;
+        }
 
-        BufferAddressInfo addressInfo = m_pBackingBuffer->GetAddressInfo();
-        desc.buffer = addressInfo.GetImpl()->Buffer;
-        desc.size   = TOTAL_TLAS_SIZE;
-        desc.type   = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-
-        DeviceInternal* pDevice = GetDevice()->GetImpl();
-        pDevice->GetCreateAccelerationStructureKHR()(pDevice->VKDevice(), &desc, nullptr, &m_VKTLAS);
-
-        // Create Instance Buffer
         BufferDesc instanceBufferDesc = {};
         instanceBufferDesc.Type       = BufferType::Data;
         instanceBufferDesc.Flags      = ResourceFlags::AllowUnorderedAccess;
-        instanceBufferDesc.Size       = sizeof(VkAccelerationStructureInstanceKHR) * MAX_INSTANCES;
+        instanceBufferDesc.Size       = sizeof(Instance) * capacity;
         instanceBufferDesc.Name       = L"InstanceBuffer";
         m_pInstanceBuffer             = Buffer::CreateBufferResource(&instanceBufferDesc, ResourceState::CommonResource);
+        const auto geometry = InstanceGeometry(m_pInstanceBuffer);
+        VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        build.geometryCount = 1;
+        build.pGeometries = &geometry;
+        VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        device->GetAccelerationStructureBuildSizesKHR()(device->VKDevice(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                                        &build, &capacity, &size);
+        m_pScratchBuffer = CreateScratchBuffer(size.buildScratchSize, L"AS::TLAS_ScratchBuffer");
+        m_pBackingBuffer = CreateASBuffer(size.accelerationStructureSize, L"AS::TLAS_BackingResource");
+        VkAccelerationStructureCreateInfoKHR desc{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        desc.buffer = m_pBackingBuffer->GetAddressInfo().GetImpl()->Buffer;
+        desc.size = size.accelerationStructureSize;
+        desc.type = build.type;
+        const auto result = device->GetCreateAccelerationStructureKHR()(device->VKDevice(), &desc, nullptr, &m_VKTLAS);
+        CauldronAssert(ASSERT_CRITICAL, result == VK_SUCCESS, L"Failed to reserve TLAS backing.");
+        m_Capacity = capacity;
+        m_ResultBytes = size.accelerationStructureSize;
     }
 
     TLASInternal::~TLASInternal()
@@ -227,12 +315,28 @@ namespace cauldron
     void TLASInternal::Build(cauldron::CommandList* pCmdList)
     {
         if (m_VKInstances.empty())
+        {
+            m_Built = false;
             return;
+        }
+        if (m_Built && !m_ForceRebuild && m_PreviousInstances.size() == m_VKInstances.size() &&
+            memcmp(m_PreviousInstances.data(), m_VKInstances.data(), m_VKInstances.size() * sizeof(Instance)) == 0)
+            return;
+        m_ForceRebuild = false;
+        m_PreviousInstances = m_VKInstances;
 
         GPUScopedProfileCapture tlasMarker(pCmdList, L"TLAS::Build");
 
         // Update instances
-        m_pInstanceBuffer->CopyData(m_VKInstances.data(), sizeof(VkAccelerationStructureInstanceKHR) * m_VKInstances.size());
+        Reserve(static_cast<uint32_t>(m_VKInstances.size()));
+        VkCommandBuffer cmd = pCmdList->GetImpl()->VKCmdBuffer();
+        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        UploadInstances(cmd, m_pInstanceBuffer, m_VKInstances);
 
         // ------------------------- //
         // Get AS build Info
@@ -263,6 +367,10 @@ namespace cauldron
 
         Barrier asBarrier = Barrier::UAV(this->GetBuffer()->GetResource());
         ResourceBarrier(pCmdList, 1, &asBarrier);
+        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        m_Built = true;
     }
 
     void TLASInternal::AddInstance(const BLAS* pBlas, const Mat4& transform, uint32_t instanceID)
@@ -274,7 +382,7 @@ namespace cauldron
         tlasStructure.instanceShaderBindingTableRecordOffset = 0;
 
         tlasStructure.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-        tlasStructure.accelerationStructureReference = pBlas->GetBuffer()->GetResource()->GetImpl()->GetDeviceAddress();
+        tlasStructure.accelerationStructureReference = static_cast<const BLASInternal*>(pBlas)->GetAddress();
 
         m_VKInstances.push_back(tlasStructure);
     }
@@ -287,32 +395,282 @@ namespace cauldron
         return new ASManagerInternal();
     }
 
+    struct ASManagerInternal::MdlasCache
+    {
+        struct Group
+        {
+            std::vector<Instance> incoming, previous, relative;
+            Instance top{};
+            const std::string* signature = nullptr;
+            VkDeviceAddress cachedAddress = 0;
+        };
+        struct Entry
+        {
+            std::unique_ptr<Buffer> result, scratch, input;
+            VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+            VkDeviceAddress address = 0;
+            uint64_t bytes = 0;
+
+            ~Entry()
+            {
+                if (handle)
+                {
+                    auto* device = GetDevice()->GetImpl();
+                    device->GetDestroyAccelerationStructureKHR()(device->VKDevice(), handle, nullptr);
+                }
+            }
+        };
+        std::map<const Entity*, Group> groups;
+        std::unordered_set<std::string> signatures;
+        std::unordered_map<const std::string*, std::unique_ptr<Entry>> entries;
+        std::atomic<bool> invalidate{false};
+        uint64_t frame = 0;
+        uint32_t previousPacked = 0;
+
+        VkDeviceAddress GetOrBuild(const std::string* key, const std::vector<Instance>& leaves, CommandList* cmdList)
+        {
+            const auto found = entries.find(key);
+            if (found != entries.end())
+                return found->second->address;
+            if (entries.size() >= 256)
+                return 0;
+
+            GPUScopedProfileCapture marker(cmdList, L"MDLAS::Build");
+            auto entry = std::make_unique<Entry>();
+            BufferDesc input{};
+            input.Type = BufferType::Data;
+            input.Size = static_cast<uint32_t>(leaves.size() * sizeof(Instance));
+            input.Name = L"MDLAS child instances";
+            entry->input.reset(Buffer::CreateBufferResource(&input, ResourceState::CommonResource));
+            const auto geometry = InstanceGeometry(entry->input.get());
+            VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+            build.type = VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
+            build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            build.geometryCount = 1;
+            build.pGeometries = &geometry;
+            const uint32_t count = static_cast<uint32_t>(leaves.size());
+            VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+            auto* device = GetDevice()->GetImpl();
+            device->GetAccelerationStructureBuildSizesKHR()(device->VKDevice(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                                            &build, &count, &size);
+            entry->bytes = size.accelerationStructureSize;
+            entry->result.reset(CreateASBuffer(size.accelerationStructureSize, L"MDLAS result"));
+            entry->scratch.reset(CreateScratchBuffer(size.buildScratchSize, L"MDLAS scratch"));
+            VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+            create.type = build.type;
+            create.buffer = entry->result->GetAddressInfo().GetImpl()->Buffer;
+            create.size = size.accelerationStructureSize;
+            const VkResult status = device->GetCreateAccelerationStructureKHR()(device->VKDevice(), &create, nullptr, &entry->handle);
+            if (status != VK_SUCCESS)
+                return 0;
+            build.dstAccelerationStructure = entry->handle;
+            build.scratchData.deviceAddress = entry->scratch->GetResource()->GetImpl()->GetDeviceAddress();
+            VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+            address.accelerationStructure = entry->handle;
+            entry->address = device->GetGetAccelerationStructureDeviceAddressKHR()(device->VKDevice(), &address);
+            auto cmd = cmdList->GetImpl()->VKCmdBuffer();
+            UploadInstances(cmd, entry->input.get(), leaves);
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = count;
+            const VkAccelerationStructureBuildRangeInfoKHR* ranges[] = {&range};
+            device->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &build, ranges);
+            AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            return entries.emplace(key, std::move(entry)).first->second->address;
+        }
+    };
+
     ASManagerInternal::ASManagerInternal() :
         ASManager()
     {
-        m_pTlas = TLAS::CreateTLAS();
+        m_ClassicTlas.reset(TLAS::CreateTLAS());
+        m_pTlas = m_ClassicTlas.get();
+        m_Mdlas = std::make_unique<MdlasCache>();
     }
 
     ASManagerInternal::~ASManagerInternal()
     {
-        delete m_pTlas;
+        m_pTlas = nullptr;
+    }
+
+    void ASManagerInternal::InvalidateGroupingCache()
+    {
+        m_Mdlas->invalidate.store(true);
     }
 
     void ASManagerInternal::Update(cauldron::CommandList* pCmdList)
     {
-        static_cast<TLASInternal*>(m_pTlas)->Reset();
+        CPUScopedProfileCapture layoutMarker(L"RT layout selection and submission");
+        const auto& mode = GetConfig()->RayTracingLayout;
+        const bool adaptive = mode == "adaptive";
+        const bool native = mode == "native" || (mode == "switch" && (m_Mdlas->frame / 90) % 2);
+        const bool selectGroups = (native || adaptive) && GetDevice()->GetImpl()->SupportsMdlas();
+        if (mode == "switch")
+        {
+            if (selectGroups && !m_SwitchPackedTlas)
+                m_SwitchPackedTlas.reset(TLAS::CreateTLAS());
+            TLAS* next = selectGroups ? m_SwitchPackedTlas.get() : m_ClassicTlas.get();
+            if (m_pTlas != next)
+            {
+                // Keep both backing stores resident. The experimental driver is exercised at a drained frame boundary.
+                GetDevice()->FlushAllCommandQueues();
+                m_pTlas = next;
+            }
+        }
+        auto* tlas = static_cast<TLASInternal*>(m_pTlas);
+        if (m_Mdlas->invalidate.exchange(false))
+        {
+            GetDevice()->FlushAllCommandQueues();
+            m_Mdlas->entries.clear();
+            m_Mdlas->groups.clear();
+            m_Mdlas->signatures.clear();
+            static_cast<TLASInternal*>(m_ClassicTlas.get())->RequireRebuild();
+            if (m_SwitchPackedTlas)
+                static_cast<TLASInternal*>(m_SwitchPackedTlas.get())->RequireRebuild();
+        }
+        tlas->Reset();
+        if (selectGroups)
+            for (auto& pair : m_Mdlas->groups)
+                pair.second.incoming.clear();
+        uint32_t leafCount = 0;
 
         while (!m_ManagedInstances.empty())
         {
             ASInstance& asInstance = m_ManagedInstances.front();
 
             const BLAS* activeBlas = asInstance.Mesh->HasAnimatedBlas() ? asInstance.AnimatedBlas : asInstance.Mesh->GetStaticBlas();
-            m_pTlas->AddInstance(activeBlas, asInstance.Transform, asInstance.Mesh->GetMeshIndex());
+            const uint32_t id = asInstance.Mesh->GetMeshIndex();
+            if (asInstance.AnimatedBlas)
+                tlas->RequireRebuild();
+            if (activeBlas && activeBlas->GetBuffer())
+            {
+                const auto address = static_cast<const BLASInternal*>(activeBlas)->GetAddress();
+                auto instance = MakeInstance(asInstance.Transform, address, id);
+                if (selectGroups && asInstance.Group && !asInstance.AnimatedBlas)
+                    m_Mdlas->groups[asInstance.Group].incoming.push_back(instance);
+                else
+                    tlas->AddInstance(instance);
+                ++leafCount;
+            }
 
             m_ManagedInstances.pop();
         }
 
-        m_pTlas->Build(pCmdList);
+        std::vector<MdlasCache::Group*> candidates;
+        std::unordered_map<const std::string*, uint32_t> repeats;
+        for (auto& pair : m_Mdlas->groups)
+        {
+            auto& group = pair.second;
+            auto& flat = group.incoming;
+            if (!selectGroups || flat.empty())
+                continue;
+            const Instance top = MakeInstance(pair.first->GetTransform(), 0, 0);
+            if (group.signature && group.previous.size() == flat.size() &&
+                memcmp(group.previous.data(), flat.data(), flat.size() * sizeof(Instance)) == 0 &&
+                memcmp(&group.top.transform, &top.transform, sizeof(top.transform)) == 0)
+            {
+                if (adaptive)
+                    ++repeats[group.signature];
+                candidates.push_back(&group);
+                continue;
+            }
+            group.signature = nullptr;
+            group.cachedAddress = 0;
+            bool translationOnly = flat.size() >= 2 && flat.size() <= 64;
+            for (size_t row = 0; row < 3; ++row)
+                for (size_t col = 0; col < 3; ++col)
+                    translationOnly &= top.transform.matrix[row][col] == (row == col ? 1.f : 0.f);
+            if (!translationOnly)
+            {
+                for (const auto& leaf : flat) tlas->AddInstance(leaf);
+                continue;
+            }
+            auto& relative = group.relative;
+            relative = flat;
+            for (auto& leaf : relative)
+            {
+                for (size_t row = 0; row < 3; ++row)
+                {
+                    float& translation = leaf.transform.matrix[row][3];
+                    float world = translation;
+                    translation -= top.transform.matrix[row][3];
+                    translationOnly &= translation + top.transform.matrix[row][3] == world;
+                }
+            }
+            if (!translationOnly)
+            {
+                for (const auto& leaf : flat) tlas->AddInstance(leaf);
+                continue;
+            }
+            std::sort(relative.begin(), relative.end(), [](const Instance& a, const Instance& b) {
+                return memcmp(&a, &b, sizeof(Instance)) < 0;
+            });
+            std::string key(reinterpret_cast<const char*>(relative.data()), relative.size() * sizeof(Instance));
+            auto existing = m_Mdlas->signatures.find(key);
+            if (existing == m_Mdlas->signatures.end())
+            {
+                if (m_Mdlas->signatures.size() >= 256)
+                {
+                    for (const auto& leaf : flat) tlas->AddInstance(leaf);
+                    continue;
+                }
+                existing = m_Mdlas->signatures.insert(std::move(key)).first;
+            }
+            group.signature = &*existing;
+            group.top = top;
+            group.previous = flat;
+            if (adaptive)
+                ++repeats[group.signature];
+            candidates.push_back(&group);
+        }
+        uint32_t packed = 0;
+        uint32_t packedLeaves = 0;
+        const auto camera = GetScene()->GetSceneInfo().CameraInfo.CameraPos;
+        for (auto* candidate : candidates)
+        {
+            auto top = candidate->top;
+            const auto& transform = top.transform.matrix;
+            const float dx = transform[0][3] - camera.getX();
+            const float dz = transform[2][3] - camera.getZ();
+            const auto repetition = adaptive ? repeats[candidate->signature] : 0;
+            const bool eligible = native || (repetition >= 4 && candidate->relative.size() >= 3 &&
+                                               (repetition >= 32 || dx * dx + dz * dz >= 24.f * 24.f));
+            if (eligible && !candidate->cachedAddress)
+                candidate->cachedAddress = m_Mdlas->GetOrBuild(candidate->signature, candidate->relative, pCmdList);
+            if (eligible && candidate->cachedAddress)
+            {
+                top.accelerationStructureReference = candidate->cachedAddress;
+                top.flags = 0;
+                tlas->AddInstance(top);
+                ++packed;
+                packedLeaves += static_cast<uint32_t>(candidate->relative.size());
+            }
+            else
+            {
+                for (const auto& leaf : candidate->incoming)
+                    tlas->AddInstance(leaf);
+            }
+        }
+        const bool changed = (m_Mdlas->previousPacked == 0) != (packed == 0);
+        ++m_Mdlas->frame;
+        if (m_Mdlas->frame % 90 == 0 || changed)
+        {
+            uint64_t mdlasBytes = 0;
+            for (const auto& entry : m_Mdlas->entries)
+                mdlasBytes += entry.second->bytes;
+            CAUDRON_LOG_INFO(L"RT layout=%S frame=%llu BLAS leaves=%u TLAS instances=%u MDLAS instances=%u cached=%zu MDLAS_result_bytes=%llu TLAS_reserved_bytes=%llu",
+                            mode.c_str(), m_Mdlas->frame, leafCount, leafCount - packedLeaves + packed,
+                            packed, m_Mdlas->entries.size(), mdlasBytes, tlas->ResultBytes());
+        }
+        m_Mdlas->previousPacked = packed;
+        if (changed)
+        {
+            GPUScopedProfileCapture transition(pCmdList, L"RT layout transition");
+            tlas->Build(pCmdList);
+        }
+        else
+            tlas->Build(pCmdList);
     }
 
 } // namespace cauldron

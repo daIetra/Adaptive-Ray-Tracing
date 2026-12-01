@@ -323,6 +323,8 @@ namespace cauldron
 
     void UIRenderModule::Execute(double, CommandList* pCmdList)
     {
+        if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkRawTimings)
+            return;
         GPUScopedProfileCapture UIMarker(pCmdList, L"UI");
 
         // If upscaler is enabled, we NEED to have hit the upscaler by now!

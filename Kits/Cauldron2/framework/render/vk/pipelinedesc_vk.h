@@ -48,6 +48,7 @@ namespace cauldron
         std::array<VkVertexInputAttributeDescription, static_cast<uint32_t>(VertexAttributeType::Count)> m_AttributeDescriptions;
 
         RootSignature* m_pRootSignature = nullptr;
+        bool m_AllowMdlas = false;
         VkPipelineVertexInputStateCreateInfo   m_VertexInputInfo = {};
         VkPipelineRasterizationStateCreateInfo m_RasterizationState = {};
         VkPipelineMultisampleStateCreateInfo   m_MultisampleState = {};

@@ -250,6 +250,21 @@ namespace cauldron
         // If this camera is the currently active camera for the scene, check for input
         if (GetScene()->GetCurrentCamera() == this)
         {
+            if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkCameraMotion)
+            {
+                m_AnimationAccumTime += static_cast<float>(deltaTime);
+                const float time = m_AnimationAccumTime;
+                const Vec4 eye(8.f + 1.8f * std::sin(time * 0.41f), 5.f + 0.45f * std::sin(time * 0.31f),
+                               26.f - 18.f * std::sin(time * 0.19f), 1.f);
+                const Vec4 direction(0.35f * std::sin(time * 0.49f), -0.17f, -1.0f, 0.f);
+                if (s_pSetJitterCallback)
+                    s_pSetJitterCallback(m_jitterValues);
+                else
+                    m_jitterValues = Vec2(0.f, 0.f);
+                LookAt(eye, eye + direction);
+                UpdateMatrices();
+                return;
+            }
             // We will scale camera displacement according to the size of the scene
             const BoundingBox& boundingBox = GetScene()->GetBoundingBox();
             float sceneSize = length(boundingBox.GetMax().getXYZ() - boundingBox.GetMin().getXYZ());

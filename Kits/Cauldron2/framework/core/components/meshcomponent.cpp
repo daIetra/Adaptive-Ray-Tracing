@@ -80,7 +80,7 @@ namespace cauldron
         {
             // Animated BLASes are handled in the RayTracing Render Module
             if (!GetData().pMesh->HasAnimatedBlas())
-                GetScene()->GetASManager()->PushInstance(GetData().pMesh, GetOwner()->GetTransform());
+                GetScene()->GetASManager()->PushInstance(GetData().pMesh, GetOwner()->GetTransform(), nullptr, GetOwner()->GetParent());
         }
     }
 

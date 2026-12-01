@@ -70,6 +70,7 @@ public:
     void Execute(double deltaTime, cauldron::CommandList* pCmdList) override;
 
 private:
+    bool m_RayTracedShadows = false;
 
     cauldron::RootSignature*    m_pRootSignature                = nullptr;
     cauldron::PipelineObject*   m_pPipelineObj                  = nullptr;
