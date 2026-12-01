@@ -1,0 +1,17 @@
+# Local build artifacts
+/build/
+/out/
+CMakeFiles/
+CMakeCache.txt
+.vs/
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.log
+.env
+.env.local
