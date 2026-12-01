@@ -46,11 +46,9 @@ Single primary hardware configuration; experimental driver required for native R
 
 Built on AMD FidelityFX SDK 2.4.0 and Cauldron 2. Upstream components retain their applicable licenses and notices. This independent research project is not affiliated with AMD. Project-specific licensing and redistribution review remain pending.
 
-## Repository guide
+## Source and documentation
 
-- [Rendering framework and shaders](Kits/Cauldron2/)
-- [Vulkan sample and benchmark scripts](Samples/Upscalers/FidelityFX_FSR/vk/)
-- [Benchmark report](https://github.com/daletra-devs/Adaptive-Ray-Tracing/blob/main/docs/BENCHMARKS.md)
-- [Roadmap](https://github.com/daletra-devs/Adaptive-Ray-Tracing/blob/main/docs/ROADMAP.md)
-- [Original AMD SDK documentation](docs/UPSTREAM-README.md)
-- [SDK license](docs/license.md), [FidelityFX license](Kits/FidelityFX/docs/license.md), [third-party notices](3rdpartynotice.md)
+- [Development branch — source code](https://github.com/daletra-devs/Adaptive-Ray-Tracing/tree/rx9070-native-lighting)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Known issues](https://github.com/daletra-devs/Adaptive-Ray-Tracing/issues)
