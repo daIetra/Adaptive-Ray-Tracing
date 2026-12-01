@@ -5,10 +5,13 @@ param(
     [Parameter(Mandatory)][string[]]$Scene,
     [ValidateSet('kernels','budgets','layouts')][string]$Study = 'kernels',
     [string[]]$Variants = @('stock','early-exit','eight-taps','native-wave'),
+    [ValidateSet('classic','adaptive','native')][string[]]$Layouts = @('classic','adaptive','native'),
     [ValidateRange(32,10000)][int]$Frames = 120,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
     [int[]]$Budgets = @(8, 24, 40),
     [ValidateRange(0,2)][int]$TileGuard = 0,
+    [ValidateRange(0,512)][int]$DynamicBufferPoolMiB = 0,
+    [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
     [switch]$NoCapture, [switch]$SkipDirect, [switch]$Reverse
 )
 
@@ -28,6 +31,8 @@ $common = @{
     Camera = 'DistrictCamera'
     Scene = $Scene
     ReflectionRange = 0
+    DynamicBufferPoolMiB = $DynamicBufferPoolMiB
+    ShadowSurveyFrame = $ShadowSurveyFrame
     BinaryDir = $bin
 }
 
@@ -46,7 +51,7 @@ $cases = @(switch ($Study) {
         }
     }
     'layouts' {
-        foreach ($layout in 'classic','adaptive','native') {
+        foreach ($layout in $Layouts) {
             foreach ($rays in $Budgets) {
                 @{ name = "$layout-direct-$rays"; layout = $layout; rays = $rays }
                 foreach ($variant in $Variants) {

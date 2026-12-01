@@ -75,6 +75,8 @@ private:
     VkShadowDenoiser* m_pShadowDenoiser = nullptr;
     struct VkReflectionHierarchy;
     VkReflectionHierarchy* m_pReflectionHierarchy = nullptr;
+    struct VkShadowSurvey;
+    VkShadowSurvey* m_pShadowSurvey = nullptr;
 #endif
     bool m_RayTracedShadows = false;
 

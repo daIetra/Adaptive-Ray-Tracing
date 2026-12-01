@@ -26,6 +26,8 @@ def read_run(folder, classified, inline=False):
         raise ValueError(f"{folder} has the wrong inline classifier state")
     lighting.pop("FidelityFXShadowClassifierGuard", 0)
     data = load_run(folder)
+    if lighting.get("FidelityFXShadowSurveyFrame"):
+        raise ValueError(f"{folder} has diagnostic instrumentation enabled")
     if data["DisplayResolution"] != data["RenderResolution"]:
         raise ValueError(f"{folder} must render natively")
     frames = data["FrameTimings"]
@@ -72,18 +74,32 @@ def select_classifier(reference, candidate, quality_reference, max_changed, inli
     }
 
 
+def compare_matched_capture(reference, candidate, inline):
+    reference_key, _ = read_run(reference, False, inline)
+    candidate_key, _ = read_run(candidate, True, inline)
+    if reference_key != candidate_key:
+        raise ValueError(f"Unmatched captures in {reference} and {candidate}")
+    return compare_images(next(reference.glob("*.png")), next(candidate.glob("*.png")))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unclassified", type=Path, required=True)
     parser.add_argument("--classified", type=Path, required=True)
     parser.add_argument("--quality-reference", type=Path, required=True)
     parser.add_argument("--max-changed", type=float, default=0.001)
+    parser.add_argument("--matched-capture", nargs=2, type=Path, action="append", default=[],
+                        metavar=("DIRECT", "CLASSIFIED"), help="Require additional aligned runs to pass the quality gate")
     parser.add_argument("--inline", action="store_true", help="Compare native multisample lighting without denoising")
     args = parser.parse_args()
     if not 0 <= args.max_changed <= 1:
         parser.error("--max-changed is a fraction between 0 and 1")
-    print(json.dumps(select_classifier(args.unclassified, args.classified, args.quality_reference,
-                                      args.max_changed, args.inline), indent=2))
+    result = select_classifier(args.unclassified, args.classified, args.quality_reference, args.max_changed, args.inline)
+    if args.matched_capture:
+        quality = [compare_matched_capture(ref, candidate, args.inline) for ref, candidate in args.matched_capture]
+        result["additional_quality"] = quality
+        result["enable_classifier"] &= all(q["pixels_gt2_fraction"] <= args.max_changed for q in quality)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

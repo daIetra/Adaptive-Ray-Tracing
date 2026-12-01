@@ -32,7 +32,41 @@ def variant(source, name):
         raise ValueError("Unexpected FidelityFX classifier source")
     if name == "stock":
         return source
-    taps = {"four-taps": 4, "eight-taps": 8, "sixteen-taps": 16}
+    taps = {"four-taps": 4, "eight-taps": 8, "sixteen-taps": 16, "four-taps-coverage": 4, "eight-taps-lean": 8}
+    if name == "eight-taps-lean":
+        # This bridge variant only supports the Cauldron call, which leaves ray bounds disabled.
+        source = source.replace("normalize(FfxClassifierSampleNormal(pixelCoord))", "FfxClassifierSampleNormal(pixelCoord)")
+        for comparison, reduction in ((">", "min"), ("<", "max")):
+            pattern = f"""                // need to find closet point in front of the receiver
+                if (pixelDepth {comparison} depthCmp)
+                {{
+                    closetDepth = {reduction}(closetDepth, pixelDepth);
+                }}
+"""
+            if source.count(pattern) != 1:
+                raise ValueError("Unexpected FidelityFX blocker reduction")
+            source = source.replace(pattern, "")
+        start = source.index("            if (bIsInActiveCascade && UseCascadesForRayT())")
+        end = source.index("\n        }\n\n        bIsActiveLane", start)
+        source = source[:start] + source[end:]
+        source = source.replace("            FfxFloat32 closetDepth = 1;\n", "").replace("            FfxFloat32 closetDepth = 0;\n", "")
+    if name == "four-taps-coverage":
+        source = source.replace("FfxUInt32 cascadeIndex = 0;", "FfxUInt32 cascadeIndex = CascadeCount();")
+        # Send pixels without a complete cascade footprint through the same full RT budget.
+        source = source.replace("            // grow search area", """            if (cascadeIndex == CascadeCount() || shadowCoord.z <= 0.0f || shadowCoord.z >= 1.0f)
+            {
+                const ClassifyResults uncovered = { FFX_TRUE, FFX_FALSE, minT, maxT };
+                return uncovered;
+            }
+
+            // grow search area""", 1)
+        source = source.replace("            shadowCoord.xy *= CascadeSize();", """            shadowCoord.xy *= CascadeSize();
+            if (any(FFX_LESS_THAN(shadowCoord.xy - radiusCoord, FfxFloat32x2(0, 0))) ||
+                any(FFX_GREATER_THAN(shadowCoord.xy + radiusCoord, FfxFloat32x2(CascadeSize(), CascadeSize()))))
+            {
+                const ClassifyResults uncovered = { FFX_TRUE, FFX_FALSE, minT, maxT };
+                return uncovered;
+            }""", 1)
     if name in taps:
         return source.replace(tap, f"x < {taps[name]}u")
 
@@ -78,7 +112,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--variant", choices=("stock", "early-exit", "four-taps", "eight-taps", "sixteen-taps",
+    parser.add_argument("--variant", choices=("stock", "early-exit", "four-taps", "eight-taps", "sixteen-taps", "four-taps-coverage", "eight-taps-lean",
                                               "native-wave-host", "wave32-backend"), required=True)
     args = parser.parse_args()
     args.output.write_text(variant(args.source.read_text(encoding="utf-8-sig"), args.variant), encoding="utf-8")

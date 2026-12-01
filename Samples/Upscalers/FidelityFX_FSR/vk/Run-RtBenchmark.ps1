@@ -6,11 +6,13 @@ param(
     [ValidateRange(0,48)][int]$ShadowRays = 1,
     [switch]$ShadowDenoiser, [switch]$ShadowClassifier, [switch]$ShadowClassifierInline,
     [ValidateRange(0,2)][int]$ShadowClassifierGuard = 0,
+    [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
     [switch]$RawShadowMask, [switch]$ShadowCenterRay,
     [switch]$HybridReflections,
     [ValidateSet(0,160,512)][int]$ReflectionRange = 160,
     [string[]]$Scene, [string]$Camera, [switch]$Motion,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
+    [ValidateRange(0,512)][int]$DynamicBufferPoolMiB = 0,
     [string]$BinaryDir = "$PSScriptRoot/x64/Release"
 )
 
@@ -21,6 +23,10 @@ if ($ShadowClassifierInline -and (!$ShadowClassifier -or $ShadowDenoiser -or $Ra
 }
 if ($ShadowClassifierGuard -and !$ShadowClassifierInline) {
     throw 'The tile guard requires inline classifier mode.'
+}
+if ($ShadowSurveyFrame -and (!$Motion -or !$ShadowRays -or $ShadowSurveyFrame -gt $Frames -or $ShadowDenoiser -or
+    ($ShadowClassifier -and !$ShadowClassifierInline) -or $RawShadowMask -or $Fsr -or $FsrNativeAA)) {
+    throw 'The shadow-ray survey requires motion, native resolution, and direct or inline multisample shadows.'
 }
 if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-Path $bin 'CauldronFidelityFXShadowVulkan.dll'))) {
     throw 'Build and stage CauldronFidelityFXShadowVulkan.dll before enabling FidelityFX shadow passes.'
@@ -38,6 +44,10 @@ $options.RayTracingLayout = $Layout
 $options.BenchmarkRawTimings = $true
 if (!$options.Contains('Presentation')) { $options.Presentation = @{} }
 $options.Presentation.Vsync = $false
+if ($DynamicBufferPoolMiB) {
+    if (!$options.Contains('Allocations')) { $options.Allocations = @{} }
+    $options.Allocations.DynamicBufferPoolSize = $DynamicBufferPoolMiB * 1MB
+}
 $options.RenderModuleOverrides.LightingRenderModule = @{
     RayTracedShadows = $true
     ShadowRays = $ShadowRays
@@ -49,6 +59,9 @@ $options.RenderModuleOverrides.LightingRenderModule = @{
     FidelityFXShadowCenterRay = [bool]$ShadowCenterRay
     FidelityFXHybridReflections = [bool]$HybridReflections
     ReflectionRange = $ReflectionRange
+}
+if ($ShadowSurveyFrame) {
+    $options.RenderModuleOverrides.LightingRenderModule.FidelityFXShadowSurveyFrame = $ShadowSurveyFrame
 }
 $options.RenderModuleOverrides.FSRApiRenderModule.DisableFrameGeneration = $true
 $options.RenderModuleOverrides.FSRApiRenderModule.NativeResolution = !($Fsr -or $FsrNativeAA)

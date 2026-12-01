@@ -276,6 +276,43 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
 #include "lightingcommon.h"
 Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
 
+#if RT_SHADOW_SURVEY
+RWStructuredBuffer<uint> ShadowRaySurvey : register(u4);
+
+[numthreads(8, 8, 1)]
+void CountShadowRaysCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 size = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
+    uint eligible = 0;
+    uint emitted = 0;
+    if (all(id.xy < size) && BaseColorAlphaTexture[id.xy].a > 0.0f)
+    {
+        for (int light = 0; light < LightInfo.LightCount; ++light)
+        {
+            if (LightInfo.LightInfo[light].Type != 0)
+                continue;
+            const float3 normal = DeCompressNormals(NormalTexture[id.xy].xyz);
+            const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
+            eligible = dot(normal, direction) > 0.0f ? RT_SHADOW_RAYS : 0u;
+#if RT_CLASSIFIER_INLINE
+            emitted = RequiresShadowRays(id.xy) ? eligible : 0u;
+#else
+            emitted = eligible;
+#endif
+            break;
+        }
+    }
+
+    const uint waveEligible = WaveActiveSum(eligible);
+    const uint waveEmitted = WaveActiveSum(emitted);
+    if (WaveIsFirstLane() && waveEligible > 0u)
+    {
+        InterlockedAdd(ShadowRaySurvey[0], waveEligible);
+        InterlockedAdd(ShadowRaySurvey[1], waveEmitted);
+    }
+}
+#endif
+
 #if RT_SHADOW_MASK
 #if RT_SHADOW_CLASSIFIER
 [numthreads(1, 1, 1)]

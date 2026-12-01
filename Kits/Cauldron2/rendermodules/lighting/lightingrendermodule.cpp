@@ -55,6 +55,80 @@ constexpr uint32_t g_NumThreadX = 8;
 constexpr uint32_t g_NumThreadY = 8;
 
 #if defined(_VK)
+struct LightingRenderModule::VkShadowSurvey
+{
+    static constexpr VkDeviceSize bytes = 2 * sizeof(uint32_t);
+    const Buffer* counters = nullptr;
+    PipelineObject* pipeline = nullptr;
+    VkBuffer readback = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VmaAllocationInfo info{};
+    const uint32_t target;
+    bool recorded = false;
+
+    explicit VkShadowSurvey(uint32_t frame) : target(frame)
+    {
+        BufferDesc desc{};
+        desc.Type = BufferType::Data;
+        desc.Flags = ResourceFlags::AllowUnorderedAccess;
+        desc.Name = L"Shadow classifier ray survey";
+        desc.Stride = sizeof(uint32_t);
+        desc.Size = static_cast<uint32_t>(bytes);
+        counters = GetDynamicResourcePool()->CreateBuffer(&desc, ResourceState::CopyDest);
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer.size = bytes;
+        buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo memory{};
+        memory.usage = VMA_MEMORY_USAGE_AUTO;
+        memory.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        const auto status = vmaCreateBuffer(GetDevice()->GetImpl()->GetVmaAllocator(), &buffer, &memory,
+                                            &readback, &allocation, &info);
+        CauldronAssert(ASSERT_CRITICAL, status == VK_SUCCESS && info.pMappedData, L"Cannot allocate shadow survey readback");
+    }
+
+    ~VkShadowSurvey()
+    {
+        auto allocator = GetDevice()->GetImpl()->GetVmaAllocator();
+        if (recorded)
+        {
+            GetDevice()->FlushAllCommandQueues();
+            if (vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS)
+            {
+                uint32_t counts[2]{};
+                memcpy(counts, info.pMappedData, sizeof(counts));
+                CAUDRON_LOG_INFO(L"Shadow ray survey frame=%u eligible=%u emitted=%u avoided=%u first directional light",
+                                 target, counts[0], counts[1], counts[0] - counts[1]);
+            }
+        }
+        if (allocation)
+            vmaDestroyBuffer(allocator, readback, allocation);
+        delete pipeline;
+    }
+
+    void Execute(CommandList* commands, ParameterSet* sets, uint32_t groupsX, uint32_t groupsY)
+    {
+        if (recorded || GetFramework()->GetBenchmarkSimulationFrame() != target)
+            return;
+        GPUScopedProfileCapture marker(commands, L"FidelityFX shadow ray survey");
+        auto* resource = counters->GetResource();
+        const auto buffer = resource->GetImpl()->GetBuffer();
+        const auto cmd = commands->GetImpl()->VKCmdBuffer();
+        vkCmdFillBuffer(cmd, buffer, 0, bytes, 0);
+        auto write = Barrier::Transition(resource, ResourceState::CopyDest, ResourceState::UnorderedAccess);
+        ResourceBarrier(commands, 1, &write);
+        sets->Bind(commands, pipeline);
+        SetPipelineState(commands, pipeline);
+        Dispatch(commands, groupsX, groupsY, 1);
+        auto copy = Barrier::Transition(resource, ResourceState::UnorderedAccess, ResourceState::CopySource);
+        ResourceBarrier(commands, 1, &copy);
+        const VkBufferCopy region{0, 0, bytes};
+        vkCmdCopyBuffer(cmd, buffer, readback, 1, &region);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+        recorded = true;
+    }
+};
+
 struct LightingRenderModule::VkReflectionHierarchy
 {
     static constexpr uint32_t mipCount = 6;
@@ -413,6 +487,12 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     const bool classify = m_RayTracedShadows && initData.value("FidelityFXShadowClassifier", false);
     const bool classifyInline = classify && !denoise && initData.value("FidelityFXShadowClassifierInline", false);
     const bool rawMask = m_RayTracedShadows && initData.value("FidelityFXRawShadowMask", false);
+    if (m_RayTracedShadows && GetConfig()->EnableBenchmark)
+    {
+        const auto surveyFrame = initData.value("FidelityFXShadowSurveyFrame", 0u);
+        if (surveyFrame)
+            m_pShadowSurvey = new VkShadowSurvey(surveyFrame);
+    }
     if (denoise || classify || rawMask)
     {
         m_pShadowDenoiser = new VkShadowDenoiser;
@@ -446,6 +526,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         signatureDesc.AddRTAccelerationStructureSet(7 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
     signatureDesc.AddTextureUAVSet(0, ShaderBindStage::Compute, 1);  // ColorTarget output
 #if defined(_VK)
+    if (m_pShadowSurvey)
+        signatureDesc.AddBufferUAVSet(4, ShaderBindStage::Compute, 1);
     if (m_pReflectionHierarchy)
         signatureDesc.AddTextureSRVSet(11 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
     if (m_pShadowDenoiser)
@@ -527,6 +609,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
 #if defined(_VK)
         psoDesc.GetImpl()->m_AllowMdlas = true;
+        if (m_pShadowSurvey)
+            defineList.emplace(L"RT_SHADOW_SURVEY", L"1");
         if (m_pReflectionHierarchy)
         {
             defineList.emplace(L"RT_HYBRID_REFLECTIONS", L"1");
@@ -574,6 +658,16 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     }
 
     // Setup the shaders to build on the pipeline object
+#if defined(_VK)
+    if (m_pShadowSurvey)
+    {
+        PipelineDesc surveyDesc;
+        surveyDesc.SetRootSignature(m_pRootSignature);
+        auto surveyShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"CountShadowRaysCS", ShaderModel::SM6_5, &defineList);
+        surveyDesc.AddShaderDesc(surveyShader);
+        m_pShadowSurvey->pipeline = PipelineObject::CreatePipelineObject(L"FidelityFX shadow ray survey", surveyDesc);
+    }
+#endif
     std::wstring shaderPath = L"lighting.hlsl";
     ShaderBuildDesc computeDesc = ShaderBuildDesc::Compute(shaderPath.c_str(), L"MainCS",
         m_RayTracedShadows ? ShaderModel::SM6_5 : ShaderModel::SM6_0, &defineList);
@@ -597,6 +691,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
 
     m_pParameters->SetTextureUAV(m_pRenderTarget,               ViewDimension::Texture2D, 0);
 #if defined(_VK)
+    if (m_pShadowSurvey)
+        m_pParameters->SetBufferUAV(m_pShadowSurvey->counters, 4);
     if (m_pReflectionHierarchy)
         m_pParameters->SetTextureSRV(m_pReflectionHierarchy->texture, ViewDimension::Texture2D, 11 + MAX_SHADOW_MAP_TEXTURES_COUNT);
     if (m_pShadowDenoiser)
@@ -643,6 +739,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
 LightingRenderModule::~LightingRenderModule()
 {
 #if defined(_VK)
+    delete m_pShadowSurvey;
     delete m_pReflectionHierarchy;
     delete m_pShadowDenoiser;
 #endif
@@ -766,6 +863,8 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
         m_pReflectionHierarchy->Execute(pCmdList, dispatchWidth, dispatchHeight);
     if (m_pShadowDenoiser)
         m_pShadowDenoiser->Execute(pCmdList, m_pParameters, m_pNormalTexture, m_pDepthTexture, dispatchWidth, dispatchHeight);
+    if (m_pShadowSurvey)
+        m_pShadowSurvey->Execute(pCmdList, m_pParameters, numGroupX, numGroupY);
 #endif
     m_pParameters->Bind(pCmdList, m_pPipelineObj);
     SetPipelineState(pCmdList, m_pPipelineObj);
