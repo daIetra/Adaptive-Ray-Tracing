@@ -134,8 +134,18 @@ def main():
                     "cached_mdlas", "mdlas_result_bytes", "tlas_reserved_bytes")
             structures.append({"run": folder.name, "layout": layout, **dict(zip(keys, map(int, values), strict=True))})
         if mode == "switch":
-            transitions.extend({"resolution": resolution, **frame} for frame in frames
-                               if PASS_LABELS["transition"] in frame["gpu_pass_ms"])
+            for index, frame in enumerate(frames):
+                passes = frame["gpu_pass_ms"]
+                if PASS_LABELS["transition"] not in passes:
+                    continue
+                nearby = frames[max(0, index - 4):index + 5]
+                transitions.append({
+                    "resolution": resolution,
+                    **frame,
+                    "tlas_and_mdlas_gpu_ms": passes[PASS_LABELS["transition"]] + passes.get(PASS_LABELS["mdlas"], 0),
+                    "nearby_selection_cpu_max_ms": max(f["layout_cpu_ms"] for f in nearby),
+                    "nearby_wall_max_ms": max(f["wall_ms"] for f in nearby),
+                })
         if trial:
             groups.setdefault((resolution, mode), []).extend(frames)
     summaries = [{"resolution": resolution, "mode": mode, "trial": "pooled", **performance(frames)}
@@ -153,7 +163,8 @@ def main():
     for resolution in ("1440", "2160"):
         for reference, candidate in (
             ("classic", "native"), ("classic", "adaptive"), ("classic", "adaptive-fsr"),
-            ("classic-fsr", "adaptive-fsr"), ("adaptive-fsr", "adaptive-fsr-rcas-off"),
+            ("classic-fsr", "adaptive-fsr"), ("classic-fsr", "classic-fsr-repeat"),
+            ("adaptive-fsr", "adaptive-fsr-rcas-off"),
             ("adaptive", "adaptive-fsr-native-aa"), ("adaptive-fsr-native-aa", "adaptive-fsr-rcas-off"),
         ):
             refs = snapshots(args.quality, resolution, reference)
