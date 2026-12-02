@@ -57,6 +57,8 @@ namespace cauldron
         VkAccelerationStructureBuildGeometryInfoKHR           m_VKRTAccelStructInputs = {};
         VkAccelerationStructureKHR                            m_VKBLAS                = VK_NULL_HANDLE;
         VkDeviceAddress                                       m_Address               = 0;
+        bool                                                  m_AllowRefit            = false;
+        uint32_t                                              m_BuildCount            = 0;
     };
 
     class TLASInternal final : public TLAS
@@ -86,6 +88,7 @@ namespace cauldron
         bool                                            m_ForceRebuild = false;
         uint32_t                                        m_Capacity = 0;
         uint64_t                                        m_ResultBytes = 0;
+        const VkBuildAccelerationStructureFlagsKHR      m_BuildFlags;
     };
 
     class ASManagerInternal final : public ASManager

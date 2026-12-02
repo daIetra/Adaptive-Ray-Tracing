@@ -18,7 +18,7 @@ PASS_LABELS = {
     "transition": "RT layout transition",
 }
 STRUCTURE_LINE = re.compile(
-    r"RT layout=(\w+) frame=(\d+) BLAS leaves=(\d+) TLAS instances=(\d+) "
+    r"RT layout=([\w-]+) frame=(\d+) BLAS leaves=(\d+) TLAS instances=(\d+) "
     r"MDLAS instances=(\d+) cached=(\d+) MDLAS_result_bytes=(\d+) TLAS_reserved_bytes=(\d+)")
 
 

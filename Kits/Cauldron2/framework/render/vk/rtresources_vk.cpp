@@ -125,14 +125,22 @@ namespace cauldron
     {
         VkAccelerationStructureBuildRangeInfoKHR* blasRanges[] = {m_VKRTBuildRangeInfos.data()};
         const VkCommandBuffer cmd = pCmdList->GetImpl()->VKCmdBuffer();
+        auto build = m_VKRTAccelStructInputs;
+        constexpr uint32_t RebuildInterval = 60;
+        if (m_AllowRefit && (m_BuildCount++ % RebuildInterval != 0))
+        {
+            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            build.srcAccelerationStructure = m_VKBLAS;
+        }
         AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                      (m_AllowRefit ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0),
                   VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                       VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
                       VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &m_VKRTAccelStructInputs, blasRanges);
+        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &build, blasRanges);
         AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                   VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
@@ -140,6 +148,9 @@ namespace cauldron
 
     void BLASInternal::AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions)
     {
+        // A skinned mesh has a rest-pose BLAS and a separate BLAS backed by its skinned vertices.
+        m_AllowRefit = GetConfig()->RayTracingLayout == "classic-refit" &&
+                       pMesh->HasAnimatedBlas() && pMesh->GetStaticBlas() != this;
         VkAccelerationStructureGeometryKHR desc;
         desc.sType        = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
         desc.pNext        = nullptr;
@@ -208,6 +219,8 @@ namespace cauldron
         m_VKRTAccelStructInputs.type  = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         m_VKRTAccelStructInputs.mode  = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         m_VKRTAccelStructInputs.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        if (m_AllowRefit)
+            m_VKRTAccelStructInputs.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
         m_VKRTAccelStructInputs.pNext = nullptr;
         m_VKRTAccelStructInputs.geometryCount = static_cast<uint32_t>(m_VKRTGeometries.size());
         m_VKRTAccelStructInputs.pGeometries   = m_VKRTGeometries.data();
@@ -222,7 +235,9 @@ namespace cauldron
         // ------------------------- //
         // Allocate Memory for AS
         // ------------------------- //
-        m_pScratchBuffer = CreateScratchBuffer(sizeInfo.buildScratchSize, L"AS::BLAS_ScratchBuffer");
+        const auto scratchBytes = m_AllowRefit ? (std::max)(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize) :
+                                                 sizeInfo.buildScratchSize;
+        m_pScratchBuffer = CreateScratchBuffer(scratchBytes, L"AS::BLAS_ScratchBuffer");
         m_pBackingBuffer = CreateASBuffer(sizeInfo.accelerationStructureSize, L"AS::BLAS_BackingResource");
 
         // Create AS Handle
@@ -252,8 +267,10 @@ namespace cauldron
         return new TLASInternal();
     }
 
-    TLASInternal::TLASInternal() : 
-        TLAS()
+    TLASInternal::TLASInternal() :
+        TLAS(),
+        m_BuildFlags(GetConfig()->RayTracingLayout == "classic-refit" ?
+                         VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR : 0)
     {
         Reserve(1);
     }
@@ -286,6 +303,7 @@ namespace cauldron
         const auto geometry = InstanceGeometry(m_pInstanceBuffer);
         VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        build.flags = m_BuildFlags;
         build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         build.geometryCount = 1;
         build.pGeometries = &geometry;
@@ -351,6 +369,7 @@ namespace cauldron
         VkAccelerationStructureBuildGeometryInfoKHR asInputs = {};
         asInputs.sType                                       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         asInputs.type                      = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        asInputs.flags                     = m_BuildFlags;
         asInputs.geometryCount                               = 1;
         asInputs.pGeometries                                 = &tlasGeometry;
         asInputs.mode                      = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;

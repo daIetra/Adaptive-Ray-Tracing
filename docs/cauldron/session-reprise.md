@@ -1,5 +1,13 @@
 # Reprise Cauldron 2 Vulkan
 
+## Reprise RT-MLAS
+
+- RX 9070 passée au pilote AMD 26.20.25.01 LLPC (Windows 32.0.32025.1005). Pour cette campagne, VK_DRIVER_FILES sélectionne le manifeste de l'ICD expérimental et les couches implicites sont désactivées. Exiger une instance MDLAS effective dans les exports en plus de la version de pilote.
+- Le mode classic-refit est une option Vulkan validée sur le quartier humide HSR à 4K native. Deux ordres de 600 trames donnent 0,534 et 0,157 ms de gain GPU face à classic, avec zéro pixel au-delà de deux niveaux RGB sur les deux captures. Le profil de production reste classic.
+- Le prototype hybride économise 41,0 % de mémoire de résultat TLAS + MDLAS mais ne réduit pas le GPU de façon reproductible face à classic-refit. Son code expérimental et les exports restent disponibles dans l'archive de preuves de la campagne. Consulter le [rapport RT-MLAS](rt-mlas-results.md) avant de refaire ces essais.
+
+## Historique ombres et HSR
+
 - Base de rendu `d9429e0`. Base du Classifier `a30f337`. La phase workflow ajoute exclusivement des outils et de la documentation. Aucun changement de pilote.
 - RX 9070, Adrenalin expérimental 26.20.25.01 LLPC, Vulkan 3840 × 2160 native. FG, upscaling, VSync et réflexions désactivés pour les études d’ombres.
 - **Classifier seul**. Huit taps, garde de tuiles 2 et 40 rayons. Gain GPU de 2,55 à 3,59 ms sur deux séries de 600 trames. Écart RGB au plus 0,07804 % sur les captures denses vérifiées. Les quatre taps échouent à la capture de durée 240. À faible budget, l’intérêt dépend du coût réel.

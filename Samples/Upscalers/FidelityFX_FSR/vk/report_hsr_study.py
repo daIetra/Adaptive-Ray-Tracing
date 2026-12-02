@@ -56,10 +56,16 @@ def crop_error(reference, candidate, box):
     return {"box": box, "pixels_gt2_fraction": sum(histogram[3:]) / pixels}
 
 
-def settings_key(folder, data):
+def settings_key(folder, data, compare_layouts=False):
     settings = json.loads((folder / "settings.json").read_text(encoding="utf-8-sig"))
     options = settings["FidelityFX FSR FFXAPI"]
     lighting = options["RenderModuleOverrides"]["LightingRenderModule"]
+    key = run_key(folder, data)
+    if compare_layouts:
+        # Keep the simulation key and compare every graphics option except the selected AS layout.
+        del options["RayTracingLayout"]
+        return (data["GPU"], data["DriverVersion"], data["API"], data["DisplayResolution"],
+                options, key[:3] + key[4:])
     return (
         data["GPU"], data["DriverVersion"], data["API"], data["DisplayResolution"],
         options["Presentation"], options.get("BenchmarkCameraMotion"),
@@ -67,7 +73,7 @@ def settings_key(folder, data):
         lighting.get("FidelityFXShadowClassifierInline"), lighting.get("FidelityFXShadowClassifierGuard"),
         lighting.get("FidelityFXCustomShadowDenoiser"),
         lighting.get("FidelityFXReflectionAnimateSamples", False),
-        run_key(folder, data),
+        key,
     )
 
 
@@ -76,6 +82,7 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--case", type=Path, nargs="+", required=True)
     parser.add_argument("--roi", nargs=4, type=int, action="append", default=[])
+    parser.add_argument("--compare-layouts", action="store_true", help="Allow the AS layout to differ")
     parser.add_argument("--driver", default="26.20.25.01", help="Required driver version in every run")
     parser.add_argument("--previous-reference", type=Path)
     parser.add_argument("--previous-case", type=Path, nargs="+")
@@ -94,10 +101,10 @@ def main():
 
     baseline = describe(args.reference, reference)
     cases = []
-    key = settings_key(args.reference, reference)
+    key = settings_key(args.reference, reference, args.compare_layouts)
     for index, folder in enumerate(args.case):
         data = load_run(folder, args.driver)
-        if key != settings_key(folder, data):
+        if key != settings_key(folder, data, args.compare_layouts):
             raise ValueError(f"Unmatched HSR comparison in {folder}")
         row = {"path": str(folder), "performance": describe(folder, data)}
         if list(folder.glob("*.png")) and list(args.reference.glob("*.png")):
@@ -105,8 +112,8 @@ def main():
             row["rois"] = [crop_error(args.reference, folder, roi) for roi in args.roi]
             if previous_reference is not None:
                 previous = args.previous_case[index]
-                previous_key = settings_key(previous, load_run(previous, args.driver))
-                if previous_key != settings_key(args.previous_reference, previous_reference) or not preceding(key, previous_key):
+                previous_key = settings_key(previous, load_run(previous, args.driver), args.compare_layouts)
+                if previous_key != settings_key(args.previous_reference, previous_reference, args.compare_layouts) or not preceding(key, previous_key):
                     raise ValueError(f"Unmatched preceding HSR capture in {previous}")
                 row["temporal_luma_residual_8bit"] = temporal_residual(
                     image_path(args.reference), image_path(folder),

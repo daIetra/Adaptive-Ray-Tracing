@@ -5,12 +5,13 @@ param(
     [Parameter(Mandatory)][string[]]$Scene,
     [Parameter(Mandatory)][string]$Bridge,
     [ValidateSet('off','legacy','legacy-hybrid','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march','adaptive-screen')][string[]]$Modes = @('queued-direct','queued','guarded'),
-    [ValidateSet('classic','native','adaptive')][string[]]$Layouts = @('classic'),
+    [ValidateSet('classic','native','adaptive','classic-refit')][string[]]$Layouts = @('classic'),
     [ValidateRange(1,32)][int]$Samples = 1,
     [ValidateRange(32,1200)][int]$Frames = 60,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,
     [ValidateRange(0,10000)][int]$SurveyFrame = 0,
     [string]$DenoiserBridge,
+    [string[]]$CacheInput,
     [switch]$NoCapture, [switch]$Reverse, [switch]$CombinedShadows, [switch]$AnimateSamples,
     [ValidateRange(0,2)][int]$RetryCount = 0
 )
@@ -22,7 +23,8 @@ $bridgePath = (Resolve-Path -LiteralPath $Bridge).Path
 $hash = (Get-FileHash -LiteralPath $bridgePath).Hash
 $runtime = Open-CauldronStudy $BinaryDir
 try {
-    $extras = if ($DenoiserBridge) { @($DenoiserBridge) } else { @() }
+    $extras = @($CacheInput | Where-Object { $_ })
+    if ($DenoiserBridge) { $extras += $DenoiserBridge }
     $key = Get-CauldronInputs $runtime $Scene @('hsr', [bool]$Reverse, $Modes, $Layouts) $extras
     $common = @{
         BinaryDir = $runtime.BinaryDir; Width = 3840; Height = 2160; Frames = $Frames; Capture = !$NoCapture
