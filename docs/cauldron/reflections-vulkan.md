@@ -29,6 +29,20 @@ La scène urbaine reproductible s'obtient avec `generate_rt_district.py <répert
 
 Utiliser `-DenoiserBridge <DLL>` pour les modes filtrés. Comparer les trajectoires filtrées et directes avec `-AnimateSamples` pour faire varier la séquence GGX à la même cadence. Pour compter les requêtes, lancer un essai séparé avec `-Frames 32 -SurveyFrame 30 -NoCapture`. Les compteurs de diagnostic perturbent le pipeline et leurs temps GPU sont exclus. `report_hsr_study.py --reference <cas> --case <cas> [<cas> …] --roi <x0> <y0> <x1> <y1> --output <rapport.json>` donne les temps médians, l'écart RGB, le PSNR et le SSIM. `--previous-reference` et `--previous-case` comparent les variations de luminance de deux captures consécutives. Le rapport sépare les pilotes. Pour diagnostiquer une autre installation, passer explicitement `--driver` avec sa version. Appliquer le seuil RGB de 0,10 % sur plusieurs trames avant d'engager une validation longue en ordre aller puis retour.
 
+Exemple PowerShell depuis la racine du dépôt, après avoir défini les chemins de la scène, des bridges et du runtime.
+
+```powershell
+$tools = './Samples/Upscalers/FidelityFX_FSR/vk'
+$common = @{ BinaryDir = $runtime; Scene = @($district, $character); Bridge = $shadowBridge }
+& "$tools/Build-CauldronVulkan.ps1" -BinaryDir $runtime -Output ./build-hsr
+& "$tools/Run-HsrStudy.ps1" @common -Output ./hsr-60 -Modes queued-direct,queued,fused,short-march,filtered-guarded,filtered-fused `
+    -Frames 60 -AnimateSamples -DenoiserBridge $reflectionBridge
+& "$tools/Run-HsrStudy.ps1" @common -Output ./hsr-600-aller -Modes queued-direct,short-march -Frames 600 -AnimateSamples
+& "$tools/Run-HsrStudy.ps1" @common -Output ./hsr-600-retour -Modes queued-direct,short-march -Frames 600 -AnimateSamples -Reverse
+```
+
+Le rapport historique compare à 26.11.2 avec `--driver 26.11.2`. Pour l'étude 26.20.25.01, la valeur par défaut du rapport suffit. Examiner la présence de l'extension et les compteurs d'instances pour distinguer le MDLAS de son repli.
+
 ## Limites du port
 
 Le calcul hors champ prend en compte les facteurs et textures glTF de couleur, métal-rugosité et émission, ainsi que l'éclairage direct et l'IBL. Le chemin écran utilise les données du G-buffer disponible, sans émission ni correspondance exacte des normales avec les normales de la géométrie RT. Les normales hors champ de géométrie skinnée proviennent du maillage de repos. Les matériaux alpha exclus du BLAS restent exclus ici. L'éclairage réfléchi utilise les ombres raster et aucune récursion. Les cartes de normales et les samplers par matériau ne sont pas reconstruits hors champ.
