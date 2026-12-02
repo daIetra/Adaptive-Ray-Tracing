@@ -92,6 +92,7 @@ struct LightingRenderModule::VkReflectionQueues
             desc.AddTextureUAVSet(12, ShaderBindStage::Compute, 1);
             desc.AddBufferUAVSet(13, ShaderBindStage::Compute, 1);
             desc.AddBufferUAVSet(14, ShaderBindStage::Compute, 1);
+            desc.AddTextureUAVSet(15, ShaderBindStage::Compute, 1);
         }
     }
 
@@ -108,6 +109,7 @@ struct LightingRenderModule::VkReflectionQueues
             set->SetTextureUAV(filter->roughness, ViewDimension::Texture2D, 12);
             set->SetBufferUAV(filter->tiles, 13);
             set->SetBufferUAV(filter->arguments, 14);
+            set->SetTextureUAV(filter->depth, ViewDimension::Texture2D, 15);
         }
     }
 
@@ -147,8 +149,9 @@ struct LightingRenderModule::VkReflectionQueues
             ResourceBarrier(commands, 2, ready);
             if (filter)
             {
-                auto roughness = Barrier::Transition(filter->roughness->GetResource(), read, write);
-                ResourceBarrier(commands, 1, &roughness);
+                Barrier inputs[] = {Barrier::Transition(filter->roughness->GetResource(), read, write),
+                    Barrier::Transition(filter->depth->GetResource(), read, write)};
+                ResourceBarrier(commands, static_cast<uint32_t>(std::size(inputs)), inputs);
             }
             bind(classify);
             Dispatch(commands, DivideRoundingUp(width, 8u), DivideRoundingUp(height, 8u), 1);
@@ -157,8 +160,9 @@ struct LightingRenderModule::VkReflectionQueues
             if (filter)
             {
                 Barrier inputs[] = {Barrier::Transition(filter->roughness->GetResource(), write, read),
+                    Barrier::Transition(filter->depth->GetResource(), write, read),
                     Barrier::UAV(filter->tiles->GetResource())};
-                ResourceBarrier(commands, 2, inputs);
+                ResourceBarrier(commands, static_cast<uint32_t>(std::size(inputs)), inputs);
             }
         }
         const auto dispatchArguments = [&](const wchar_t* label) {

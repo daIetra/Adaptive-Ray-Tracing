@@ -13,4 +13,5 @@ namespace cauldron::legacy_vk
         uint32_t width, height, frame;
     };
     using DispatchReflectionDenoiser = uint32_t (*)(void*, const ReflectionFrame&, ShadowDenoiserMarker, void*);
+    using CreateReflectionDenoiser = uint32_t (*)(VkDevice, VkPhysicalDevice, uint32_t, uint32_t, bool, VkFormat, void**);
 }

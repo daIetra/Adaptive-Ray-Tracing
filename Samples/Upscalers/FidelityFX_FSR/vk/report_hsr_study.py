@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
-from summarize_rt_results import load_run
+from summarize_rt_results import STRUCTURE_LINE, load_run, temporal_residual
 from summarize_shadow_denoiser import image_path, image_quality, run_key, stats
 
 
@@ -29,7 +29,16 @@ def describe(folder, data):
         for label in sorted(labels)
         if label.startswith(("HSR ", "DENOISER-REFLECTIONS", "Copy to output", "FidelityFX reflection"))
     }
-    matches = SURVEY.findall((folder / "Cauldron.log").read_text(encoding="utf-8-sig"))
+    log = (folder / "Cauldron.log").read_text(encoding="utf-8-sig")
+    result["mdlas_extension_missing"] = "Extension VK_AMDX_multi_level_acceleration_structure not found" in log
+    layouts = STRUCTURE_LINE.findall(log)
+    if layouts:
+        layout, frame, leaves, tlas, mdlas, cached, mdlas_bytes, tlas_bytes = layouts[-1]
+        result["layout"] = dict(
+            requested=layout, frame=int(frame), blas_leaves=int(leaves), tlas_instances=int(tlas),
+            mdlas_instances=int(mdlas), cached_mdlas=int(cached), mdlas_bytes=int(mdlas_bytes), tlas_bytes=int(tlas_bytes),
+        )
+    matches = SURVEY.findall(log)
     if matches:
         result["survey"] = {key: int(value) for key, value in zip(SURVEY_FIELDS, matches[-1], strict=True) if value}
     return result
@@ -47,26 +56,65 @@ def crop_error(reference, candidate, box):
     return {"box": box, "pixels_gt2_fraction": sum(histogram[3:]) / pixels}
 
 
+def settings_key(folder, data):
+    settings = json.loads((folder / "settings.json").read_text(encoding="utf-8-sig"))
+    options = settings["FidelityFX FSR FFXAPI"]
+    lighting = options["RenderModuleOverrides"]["LightingRenderModule"]
+    return (
+        data["GPU"], data["DriverVersion"], data["API"], data["DisplayResolution"],
+        options["Presentation"], options.get("BenchmarkCameraMotion"),
+        lighting.get("ShadowRays"), lighting.get("FidelityFXShadowClassifier"),
+        lighting.get("FidelityFXShadowClassifierInline"), lighting.get("FidelityFXShadowClassifierGuard"),
+        lighting.get("FidelityFXCustomShadowDenoiser"),
+        lighting.get("FidelityFXReflectionAnimateSamples", False),
+        run_key(folder, data),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--case", type=Path, nargs="+", required=True)
     parser.add_argument("--roi", nargs=4, type=int, action="append", default=[])
+    parser.add_argument("--driver", default="26.20.25.01", help="Required driver version in every run")
+    parser.add_argument("--previous-reference", type=Path)
+    parser.add_argument("--previous-case", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    reference = load_run(args.reference)
+    reference = load_run(args.reference, args.driver)
+    previous_reference = None
+    if args.previous_reference or args.previous_case:
+        if not (args.previous_reference and args.previous_case and len(args.previous_case) == len(args.case)):
+            parser.error("Provide the preceding reference and one preceding capture per case.")
+        previous_reference = load_run(args.previous_reference, args.driver)
+
+    def preceding(current, previous):
+        return (current[:-1] == previous[:-1] and current[-1][0] == previous[-1][0]
+                and current[-1][1] == previous[-1][1] + 1 and current[-1][2:] == previous[-1][2:])
+
     baseline = describe(args.reference, reference)
     cases = []
-    for folder in args.case:
-        data = load_run(folder)
-        if run_key(args.reference, reference) != run_key(folder, data):
+    key = settings_key(args.reference, reference)
+    for index, folder in enumerate(args.case):
+        data = load_run(folder, args.driver)
+        if key != settings_key(folder, data):
             raise ValueError(f"Unmatched HSR comparison in {folder}")
         row = {"path": str(folder), "performance": describe(folder, data)}
         if list(folder.glob("*.png")) and list(args.reference.glob("*.png")):
             row["quality"] = image_quality(args.reference, folder)
             row["rois"] = [crop_error(args.reference, folder, roi) for roi in args.roi]
+            if previous_reference is not None:
+                previous = args.previous_case[index]
+                previous_key = settings_key(previous, load_run(previous, args.driver))
+                if previous_key != settings_key(args.previous_reference, previous_reference) or not preceding(key, previous_key):
+                    raise ValueError(f"Unmatched preceding HSR capture in {previous}")
+                row["temporal_luma_residual_8bit"] = temporal_residual(
+                    image_path(args.reference), image_path(folder),
+                    image_path(args.previous_reference), image_path(previous),
+                )
         cases.append(row)
-    args.output.write_text(json.dumps({"reference": str(args.reference), "baseline": baseline, "cases": cases},
+    args.output.write_text(json.dumps({"reference": str(args.reference), "driver": reference["DriverVersion"],
+                                     "baseline": baseline, "cases": cases},
                                      indent=2), encoding="utf-8")
     for row in cases:
         q = row.get("quality")

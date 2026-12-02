@@ -130,8 +130,13 @@ bool TraceScreenReflection(RayDesc ray, uint2 renderSize, out uint2 hitPixel)
     const float3 d = ProjectReflectionPosition(step) - p;
     bool valid;
     uint iterations;
-    const float3 hit = FFX_SSSR_HierarchicalRaymarch(p, d, true, renderSize, 0, 0, 48, valid, iterations);
-    if (!valid || iterations >= 48 || any(hit.xy < 0.0f) || any(hit.xy >= 1.0f))
+#if defined(RT_REFLECTION_MARCH_LIMIT)
+    const uint limit = RT_REFLECTION_MARCH_LIMIT;
+#else
+    const uint limit = 48;
+#endif
+    const float3 hit = FFX_SSSR_HierarchicalRaymarch(p, d, true, renderSize, 0, 0, limit, valid, iterations);
+    if (!valid || iterations >= limit || any(hit.xy < 0.0f) || any(hit.xy >= 1.0f))
         return false;
 #if RT_REFLECTION_STRICT
     const float thickness = 0.16f;

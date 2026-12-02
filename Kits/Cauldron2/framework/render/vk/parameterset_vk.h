@@ -46,6 +46,20 @@ namespace cauldron
 
         virtual void OnResourceResized() override;
 
+        // The caller must wait for all in-flight uses before changing shared SRVs.
+        template<typename Update>
+        void WriteAllBufferedSetsAfterIdle(Update&& update)
+        {
+            struct RestoreUsage
+            {
+                UsageState& state;
+                UsageState prior;
+                ~RestoreUsage() { state = prior; }
+            } restore{m_UsageState, m_UsageState};
+            m_UsageState = UsageState::Unbound;
+            update(*this);
+        }
+
     private:
         friend class ParameterSet;
         ParameterSetInternal(RootSignature* pRootSignature, ResourceView* pImmediateViews);

@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$BinaryDir,
     [Parameter(Mandatory)][string[]]$Scene,
     [Parameter(Mandatory)][string]$Bridge,
-    [ValidateSet('off','legacy','legacy-hybrid','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective')][string[]]$Modes = @('queued-direct','queued','guarded'),
+    [ValidateSet('off','legacy','legacy-hybrid','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march')][string[]]$Modes = @('queued-direct','queued','guarded'),
     [ValidateSet('classic','native','adaptive')][string[]]$Layouts = @('classic'),
     [ValidateRange(1,32)][int]$Samples = 1,
     [ValidateRange(32,1200)][int]$Frames = 60,
@@ -31,7 +31,7 @@ try {
     }
     $cases = @(foreach ($layout in $Layouts) {
         foreach ($mode in $Modes) {
-            $world = $mode -in 'direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','fused','selective'
+            $world = $mode -in 'direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march'
             @{
                 Output = Join-Path $Output "$layout-$mode-$Samples"
                 Layout = $layout

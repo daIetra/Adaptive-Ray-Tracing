@@ -54,8 +54,9 @@ namespace
 extern "C" __declspec(dllexport) void CauldronReflectionDenoiserTileHeader() {}
 #endif
 
-extern "C" __declspec(dllexport) uint32_t CauldronCreateReflectionDenoiser(
-    VkDevice device, VkPhysicalDevice physicalDevice, uint32_t width, uint32_t height, bool invertedDepth, void** result)
+extern "C" __declspec(dllexport) uint32_t CauldronCreateReflectionDenoiserWithNormalFormat(
+    VkDevice device, VkPhysicalDevice physicalDevice, uint32_t width, uint32_t height, bool invertedDepth,
+    VkFormat normalFormat, void** result)
 {
     *result = nullptr;
     auto context = std::make_unique<Context>();
@@ -68,6 +69,7 @@ extern "C" __declspec(dllexport) uint32_t CauldronCreateReflectionDenoiser(
     if (status != FFX_OK) return status;
     setup.flags = FFX_DENOISER_REFLECTIONS | (invertedDepth ? FFX_DENOISER_ENABLE_DEPTH_INVERTED : 0);
     setup.windowSize = {width, height};
+    setup.normalsHistoryBufferFormat = ffxGetSurfaceFormatVK(normalFormat);
     const auto created = ffxDenoiserContextCreate(&context->effect, &setup);
     if (created == FFX_OK) *result = context.release();
     return created;

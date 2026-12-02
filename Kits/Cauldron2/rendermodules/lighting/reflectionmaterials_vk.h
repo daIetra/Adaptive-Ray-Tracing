@@ -4,6 +4,7 @@
 #include "../../framework/render/material.h"
 #include "../../framework/render/mesh.h"
 #include "../../framework/render/vk/buffer_vk.h"
+#include "../../framework/render/vk/parameterset_vk.h"
 #include <mutex>
 
 struct LightingRenderModule::VkReflectionMaterials final : cauldron::ContentListener
@@ -77,7 +78,7 @@ struct LightingRenderModule::VkReflectionMaterials final : cauldron::ContentList
         using namespace cauldron;
         std::lock_guard lock(mutex);
         if (!dirty) return;
-        if (ranges) GetDevice()->FlushAllCommandQueues();
+        GetDevice()->FlushAllCommandQueues();
         GPUScopedProfileCapture marker(commands, L"HSR material table upload");
         std::vector<Range> meshData(meshes.size());
         std::vector<SurfaceData> geometry;
@@ -157,11 +158,13 @@ struct LightingRenderModule::VkReflectionMaterials final : cauldron::ContentList
         };
         ranges = upload(meshData, L"HSR mesh ranges");
         surfaces = upload(geometry, L"HSR surface materials");
-        parameters->SetBufferSRV(ranges.get(), meshSlot);
-        parameters->SetBufferSRV(surfaces.get(), surfaceSlot);
         const auto count = static_cast<uint32_t>(textures.size());
-        for (uint32_t i = 0; i < (std::max)(count, previousTextureCount); ++i)
-            parameters->SetTextureSRV(i < count ? textures[i] : fallback, ViewDimension::Texture2D, textureSlot + i);
+        static_cast<ParameterSetInternal*>(parameters)->WriteAllBufferedSetsAfterIdle([&](ParameterSetInternal& bindings) {
+            bindings.SetBufferSRV(ranges.get(), meshSlot);
+            bindings.SetBufferSRV(surfaces.get(), surfaceSlot);
+            for (uint32_t i = 0; i < (std::max)(count, previousTextureCount); ++i)
+                bindings.SetTextureSRV(i < count ? textures[i] : fallback, ViewDimension::Texture2D, textureSlot + i);
+        });
         previousTextureCount = count;
         if (overflow) CauldronWarning(L"HSR material textures exceed the descriptor budget. Extra textures use factors.");
         CAUDRON_LOG_INFO(L"HSR geometry table: %u mesh slots, %u surfaces, %u textures",

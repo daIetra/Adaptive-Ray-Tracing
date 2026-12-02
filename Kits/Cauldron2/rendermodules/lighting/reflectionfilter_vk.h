@@ -5,7 +5,7 @@
 struct VkReflectionFilter
 {
     HMODULE library = nullptr;
-    legacy_vk::CreateShadowDenoiser create = nullptr;
+    legacy_vk::CreateReflectionDenoiser create = nullptr;
     legacy_vk::DestroyShadowDenoiser destroy = nullptr;
     legacy_vk::DispatchReflectionDenoiser dispatch = nullptr;
     void* context = nullptr;
@@ -22,12 +22,13 @@ struct VkReflectionFilter
     uint32_t width = 0, height = 0, frame = 0;
     const bool tiles2D;
 
-    VkReflectionFilter(const std::wstring& libraryPath, const Texture* gbufferDepth, const Texture* gbufferNormal, bool useTiles2D)
-        : depth(gbufferDepth), normals(gbufferNormal), tiles2D(useTiles2D)
+    VkReflectionFilter(const std::wstring& libraryPath, const Texture* gbufferNormal, bool useTiles2D)
+        : normals(gbufferNormal), tiles2D(useTiles2D)
     {
         library = LoadLibraryExW(libraryPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         CauldronAssert(ASSERT_CRITICAL, library, L"Could not load the Vulkan Reflection Denoiser bridge");
-        create = reinterpret_cast<legacy_vk::CreateShadowDenoiser>(GetProcAddress(library, "CauldronCreateReflectionDenoiser"));
+        create = reinterpret_cast<legacy_vk::CreateReflectionDenoiser>(
+            GetProcAddress(library, "CauldronCreateReflectionDenoiserWithNormalFormat"));
         destroy = reinterpret_cast<legacy_vk::DestroyShadowDenoiser>(GetProcAddress(library, "CauldronDestroyReflectionDenoiser"));
         dispatch = reinterpret_cast<legacy_vk::DispatchReflectionDenoiser>(GetProcAddress(library, "CauldronDispatchReflectionDenoiser"));
         CauldronAssert(ASSERT_CRITICAL, create && destroy && dispatch, L"Invalid Vulkan Reflection Denoiser bridge");
@@ -49,7 +50,8 @@ struct VkReflectionFilter
         history = texture(L"HSR radiance scratch", ResourceFormat::RGBA16_FLOAT, write);
         varianceA = texture(L"HSR variance 0", ResourceFormat::R16_FLOAT, write);
         varianceB = texture(L"HSR variance 1", ResourceFormat::R16_FLOAT, write);
-        roughness = texture(L"HSR extracted roughness", ResourceFormat::R16_FLOAT, read);
+        roughness = texture(L"HSR extracted roughness", ResourceFormat::R8_UNORM, read);
+        depth = texture(L"HSR depth for history", ResourceFormat::R32_FLOAT, read);
         output = texture(L"HSR denoised radiance", ResourceFormat::RGBA16_FLOAT, read);
         BufferDesc buffer{};
         buffer.Type = BufferType::Data;
@@ -88,7 +90,9 @@ struct VkReflectionFilter
                 context = nullptr;
             }
             auto* device = GetDevice()->GetImpl();
-            const auto code = create(device->VKDevice(), device->VKPhysicalDevice(), w, h, GetConfig()->InvertedDepth, &context);
+            const auto normalFormat = normals->GetResource()->GetImpl()->GetImageCreateInfo().format;
+            const auto code = create(device->VKDevice(), device->VKPhysicalDevice(), w, h, GetConfig()->InvertedDepth,
+                normalFormat, &context);
             CauldronAssert(ASSERT_CRITICAL, code == 0 && context, L"AMD Reflection Denoiser creation failed (0x%x)", code);
             width = w;
             height = h;

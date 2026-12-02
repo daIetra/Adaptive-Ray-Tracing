@@ -620,8 +620,10 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     m_pDepthTexture = GetFramework()->GetRenderTexture(L"GBufferDepth");
 #if defined(_VK)
     const auto reflectionMode = initData.value("FidelityFXReflectionMode", std::string("legacy"));
-    const bool reflectionFused = reflectionMode == "fused" || reflectionMode == "selective";
-    const bool reflectionTiles2D = reflectionMode == "filtered-2d" || reflectionMode == "filtered-guarded";
+    const bool reflectionFused = reflectionMode == "fused" || reflectionMode == "selective" ||
+        reflectionMode == "short-march" || reflectionMode == "filtered-fused";
+    const bool reflectionTiles2D = reflectionMode == "filtered-2d" || reflectionMode == "filtered-guarded" ||
+        reflectionMode == "filtered-fused";
     const bool reflectionFiltered = reflectionMode == "filtered" || reflectionTiles2D;
     const bool reflectionHybrid = reflectionMode == "hybrid" || reflectionMode == "queued" ||
         reflectionMode == "guarded" || reflectionFiltered || reflectionFused;
@@ -637,7 +639,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         if (reflectionFiltered)
             m_pReflectionQueues->filter = std::make_unique<VkReflectionFilter>(
                 StringToWString(initData.value("FidelityFXReflectionDenoiserBridge", std::string{})),
-                m_pDepthTexture, m_pNormalTexture, reflectionTiles2D);
+                m_pNormalTexture, reflectionTiles2D);
     }
     if (m_RayTracedShadows && (initData.value("FidelityFXHybridReflections", false) || reflectionHybrid))
         m_pReflectionHierarchy = new VkReflectionHierarchy(m_pDepthTexture);
@@ -762,6 +764,15 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     psoDesc.SetRootSignature(m_pRootSignature);
 
     DefineList defineList;
+#if defined(_VK)
+    const auto makeShadowDefines = [&defineList] {
+        auto shadowDefines = defineList;
+        shadowDefines.erase(L"RT_REFLECTION_WORLD");
+        shadowDefines.erase(L"RT_REFLECTION_QUEUES");
+        shadowDefines.erase(L"RT_HYBRID_REFLECTIONS");
+        return shadowDefines;
+    };
+#endif
     defineList.emplace(L"NUM_THREAD_X", std::to_wstring(g_NumThreadX));
     defineList.emplace(L"NUM_THREAD_Y", std::to_wstring(g_NumThreadY));
     defineList.emplace(L"DEF_SSAO", std::to_wstring(1));
@@ -789,9 +800,15 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
             defineList.emplace(L"RT_REFLECTION_QUEUES", L"1");
             defineList.emplace(L"RT_REFLECTION_RESULT_SLOT", L"t" + std::to_wstring(VkReflectionQueues::resultSlot));
             if (m_pReflectionQueues->surveyFrame) defineList.emplace(L"RT_REFLECTION_SURVEY", L"1");
-            if (reflectionMode == "guarded" || reflectionMode == "filtered-guarded" || reflectionMode == "selective")
+            if (reflectionMode == "guarded" || reflectionMode == "filtered-guarded" ||
+                reflectionMode == "filtered-fused" || reflectionMode == "selective")
                 defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
             if (reflectionMode == "selective") defineList.emplace(L"RT_REFLECTION_SELECTIVE", L"1");
+            if (reflectionMode == "short-march")
+            {
+                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
+                defineList.emplace(L"RT_REFLECTION_MARCH_LIMIT", L"12");
+            }
             if (m_pReflectionQueues->filter)
             {
                 defineList.emplace(L"RT_REFLECTION_DENOISE", L"1");
@@ -834,7 +851,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
                 PipelineDesc shadowDesc;
                 shadowDesc.SetRootSignature(m_pRootSignature);
                 shadowDesc.GetImpl()->m_AllowMdlas = true;
-                auto shader = ShaderBuildDesc::Compute(L"lighting.hlsl", entry, ShaderModel::SM6_5, &defineList);
+                auto shadowDefines = makeShadowDefines();
+                auto shader = ShaderBuildDesc::Compute(L"lighting.hlsl", entry, ShaderModel::SM6_5, &shadowDefines);
                 shadowDesc.AddShaderDesc(shader);
                 return PipelineObject::CreatePipelineObject(label, shadowDesc);
             };
@@ -867,7 +885,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
             {
                 PipelineDesc dispatchDesc;
                 dispatchDesc.SetRootSignature(m_pRootSignature);
-                auto dispatchShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"BuildShadowDispatchCS", ShaderModel::SM6_5, &defineList);
+                auto shadowDefines = makeShadowDefines();
+                auto dispatchShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"BuildShadowDispatchCS", ShaderModel::SM6_5, &shadowDefines);
                 dispatchDesc.AddShaderDesc(dispatchShader);
                 m_pShadowDenoiser->buildDispatch = PipelineObject::CreatePipelineObject(L"FidelityFX prepare shadow dispatch", dispatchDesc);
             }
@@ -881,7 +900,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     {
         PipelineDesc surveyDesc;
         surveyDesc.SetRootSignature(m_pRootSignature);
-        auto surveyShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"CountShadowRaysCS", ShaderModel::SM6_5, &defineList);
+        auto shadowDefines = makeShadowDefines();
+        auto surveyShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"CountShadowRaysCS", ShaderModel::SM6_5, &shadowDefines);
         surveyDesc.AddShaderDesc(surveyShader);
         m_pShadowSurvey->pipeline = PipelineObject::CreatePipelineObject(L"FidelityFX shadow ray survey", surveyDesc);
     }

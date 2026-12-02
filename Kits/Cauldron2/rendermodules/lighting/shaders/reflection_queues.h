@@ -10,6 +10,7 @@ Texture2D<float4> ReflectionResult : register(RT_REFLECTION_RESULT_SLOT);
 [[vk::image_format("unknown")]] RWTexture2D<float> ReflectionRoughness : register(u12);
 RWStructuredBuffer<uint> ReflectionFilterTiles : register(u13);
 RWStructuredBuffer<uint> ReflectionFilterArgs : register(u14);
+[[vk::image_format("unknown")]] RWTexture2D<float> ReflectionFilterDepth : register(u15);
 groupshared uint reflectionTileActive;
 #endif
 
@@ -54,6 +55,7 @@ void ClassifyReflectionPixelsCS(uint3 id : SV_DispatchThreadID, uint thread : SV
         ReflectionRaw[id.xy] = 0.0f;
 #if RT_REFLECTION_DENOISE
         ReflectionRoughness[id.xy] = AoRoughnessMetallicTexture[id.xy].g;
+        ReflectionFilterDepth[id.xy] = DepthTexture[id.xy].x;
 #endif
         if (BaseColorAlphaTexture[id.xy].a > 0.0f && AoRoughnessMetallicTexture[id.xy].g < 0.76f * 0.76f)
         {

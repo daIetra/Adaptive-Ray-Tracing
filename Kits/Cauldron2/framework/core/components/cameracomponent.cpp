@@ -234,10 +234,12 @@ namespace cauldron
 
     void CameraComponent::Update(double deltaTime)
     {
+        const bool benchmarkMotion = GetConfig()->EnableBenchmark && GetConfig()->BenchmarkCameraMotion;
         if (m_SkipUpdate)
         {
             m_SkipUpdate = false;
-            return;
+            if (!benchmarkMotion)
+                return;
         }
         // Always update temporal information
         m_PrevViewMatrix = m_ViewMatrix;
@@ -250,10 +252,13 @@ namespace cauldron
         // If this camera is the currently active camera for the scene, check for input
         if (GetScene()->GetCurrentCamera() == this)
         {
-            if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkCameraMotion)
+            if (benchmarkMotion)
             {
                 m_AnimationAccumTime += static_cast<float>(deltaTime);
-                const float time = m_AnimationAccumTime;
+                const double fixedDelta = GetConfig()->BenchmarkFixedDelta;
+                const float time = fixedDelta > 0.0
+                    ? static_cast<float>(GetFramework()->GetBenchmarkSimulationFrame() * fixedDelta)
+                    : m_AnimationAccumTime;
                 const Vec4 eye(8.f + 1.8f * std::sin(time * 0.41f), 5.f + 0.45f * std::sin(time * 0.31f),
                                26.f - 18.f * std::sin(time * 0.19f), 1.f);
                 const Vec4 direction(0.35f * std::sin(time * 0.49f), -0.17f, -1.0f, 0.f);

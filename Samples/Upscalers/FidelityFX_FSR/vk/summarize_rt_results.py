@@ -22,13 +22,13 @@ STRUCTURE_LINE = re.compile(
     r"MDLAS instances=(\d+) cached=(\d+) MDLAS_result_bytes=(\d+) TLAS_reserved_bytes=(\d+)")
 
 
-def load_run(folder):
+def load_run(folder, driver="26.20.25.01"):
     files = list(folder.glob("*perf*.json"))
     if len(files) != 1:
         raise ValueError(f"{folder} has {len(files)} benchmark exports")
     data = json.loads(files[0].read_text(encoding="utf-8-sig"))
     frames = data["FrameTimings"]
-    if (data["GPU"] != "AMD Radeon RX 9070" or "26.20.25.01" not in data["DriverVersion"]
+    if (data["GPU"] != "AMD Radeon RX 9070" or driver not in data["DriverVersion"]
             or not frames or any(not math.isfinite(f["wall_ms"]) or f["wall_ms"] <= 0 for f in frames)):
         raise ValueError(f"Unexpected adapter, driver or frametimes in {folder}")
     if any("FFX API FSR Frame Generation Prepare" in f["gpu_pass_ms"] for f in frames):
