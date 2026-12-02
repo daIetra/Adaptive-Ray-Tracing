@@ -143,12 +143,12 @@ bool TraceScreenReflection(RayDesc ray, uint2 renderSize, out uint2 hitPixel)
 #else
     const float thickness = 0.4f;
 #endif
-    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, thickness) < 0.9f)
-        return false;
 #if RT_REFLECTION_STRICT
     if (any(hit.xy < 0.015f) || any(hit.xy > 0.985f))
         return false;
 #endif
+    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, thickness) < 0.9f)
+        return false;
     hitPixel = uint2(hit.xy * renderSize);
     const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
         float4(hit.xy * float2(2.f, -2.f) + float2(-1.f, 1.f), DepthTexture[hitPixel].x, 1));

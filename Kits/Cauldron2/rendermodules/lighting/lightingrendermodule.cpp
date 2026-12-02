@@ -620,7 +620,8 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
     m_pDepthTexture = GetFramework()->GetRenderTexture(L"GBufferDepth");
 #if defined(_VK)
     const auto reflectionMode = initData.value("FidelityFXReflectionMode", std::string("legacy"));
-    const bool reflectionFused = reflectionMode == "fused" || reflectionMode == "selective" ||
+    const bool reflectionAdaptiveScreen = reflectionMode == "adaptive-screen";
+    const bool reflectionFused = reflectionAdaptiveScreen || reflectionMode == "fused" || reflectionMode == "selective" ||
         reflectionMode == "short-march" || reflectionMode == "filtered-fused";
     const bool reflectionTiles2D = reflectionMode == "filtered-2d" || reflectionMode == "filtered-guarded" ||
         reflectionMode == "filtered-fused";
@@ -634,14 +635,15 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         m_pReflectionMaterials = new VkReflectionMaterials;
     if (m_pReflectionMaterials && reflectionQueued)
     {
-        m_pReflectionQueues = new VkReflectionQueues(reflectionHybrid, reflectionFused, reflectionSamples,
+        m_pReflectionQueues = new VkReflectionQueues(reflectionHybrid, reflectionFused, reflectionAdaptiveScreen, reflectionSamples,
             GetConfig()->EnableBenchmark ? initData.value("FidelityFXReflectionSurveyFrame", 0u) : 0u);
         if (reflectionFiltered)
             m_pReflectionQueues->filter = std::make_unique<VkReflectionFilter>(
                 StringToWString(initData.value("FidelityFXReflectionDenoiserBridge", std::string{})),
                 m_pNormalTexture, reflectionTiles2D);
     }
-    if (m_RayTracedShadows && (initData.value("FidelityFXHybridReflections", false) || reflectionHybrid))
+    if (m_RayTracedShadows && !reflectionAdaptiveScreen &&
+        (initData.value("FidelityFXHybridReflections", false) || reflectionHybrid))
         m_pReflectionHierarchy = new VkReflectionHierarchy(m_pDepthTexture);
 #endif
 
@@ -809,6 +811,11 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
                 defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
                 defineList.emplace(L"RT_REFLECTION_MARCH_LIMIT", L"12");
             }
+            if (reflectionAdaptiveScreen)
+            {
+                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
+                defineList.emplace(L"RT_REFLECTION_ADAPTIVE_SCREEN", L"1");
+            }
             if (m_pReflectionQueues->filter)
             {
                 defineList.emplace(L"RT_REFLECTION_DENOISE", L"1");
@@ -820,7 +827,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         }
         if (m_pShadowSurvey)
             defineList.emplace(L"RT_SHADOW_SURVEY", L"1");
-        if (m_pReflectionHierarchy)
+        if (m_pReflectionHierarchy || (m_pReflectionQueues && reflectionAdaptiveScreen))
         {
             defineList.emplace(L"RT_HYBRID_REFLECTIONS", L"1");
             defineList.emplace(L"RT_HIERARCHY_REGISTER", L"t" + std::to_wstring(11 + MAX_SHADOW_MAP_TEXTURES_COUNT));

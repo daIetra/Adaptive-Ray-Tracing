@@ -23,6 +23,7 @@ La scène urbaine reproductible s'obtient avec `generate_rt_district.py <répert
 | `fused` | Un dispatch pour les intersections et une file de pixels. Validation nominale |
 | `selective` | Fusion et validation stricte. La rugosité et le poids spéculaire peuvent déclencher directement le RT |
 | `short-march` | Fusion et validation stricte. Le parcours écran se limite à 12 itérations avant le repli |
+| `adaptive-screen` | Classification et traçage dans une passe par tuiles 8 × 8. Les bornes de Fresnel économisent des lectures pour les pixels inactifs. La rugosité et la direction limitent le budget à deux ou quatre sondes de profondeur. Les rejets utilisent le même RT matériel |
 | `filtered` | Témoin avec bridge AMD 1D. Limite de 65 535 tuiles dans le port Vulkan |
 | `filtered-2d`, `filtered-guarded` | Filtres spatiaux et temporels AMD avec dispatch 2D, validation écran nominale ou stricte et bridge 2D |
 | `filtered-fused` | Même validation et filtre que `filtered-guarded`, avec fusion du parcours écran et du recours matériel |
@@ -42,6 +43,31 @@ $common = @{ BinaryDir = $runtime; Scene = @($district, $character); Bridge = $s
 ```
 
 Le rapport historique compare à 26.11.2 avec `--driver 26.11.2`. Pour l'étude 26.20.25.01, la valeur par défaut du rapport suffit. Examiner la présence de l'extension et les compteurs d'instances pour distinguer le MDLAS de son repli.
+
+## Parcours adaptatif par tuiles
+
+`adaptive-screen` retire la liste compacte, le dispatch indirect et la pyramide de profondeur de ce mode. Une passe 8 × 8 écrit une fois le résultat par pixel. Les bornes de Fresnel permettent d'écarter certains pixels avant de charger leur profondeur et leur normale. Les pixels ambigus réutilisent ces valeurs pour le classement exact et la génération du rayon. Le contrôle `queued-direct` conserve le chemin RT de référence.
+
+Le parcours personnalisé avance sur l'axe dominant du rayon projeté dans le G-buffer. Il rejette les lobes larges et les rayons qui progressent vers la caméra. Le budget vaut deux sondes, ou quatre pour une surface lisse et une direction suffisamment axiale. La séparation en profondeur peut doubler le pas. Avant de reconstruire une intersection, le parcours exige que l'écart de profondeur tienne dans la variation correspondant à un pixel. Pour une intersection acceptée, la position et la normale reconstruites servent directement à l'éclairage. [McGuire et Mara, parcours de profondeur en espace écran](https://jcgt.org/published/0003/04/04/)
+
+Comparer le RT direct et l'adaptatif avec `-Modes queued-direct,adaptive-screen -CombinedShadows -AnimateSamples`. Faire d'abord 60 trames à vitesse normale et à `-MotionScale 2.5`, puis 600 trames dans les deux ordres pour chaque trajectoire. Utiliser un dossier de sortie distinct par ordre et garder le seuil de 0,10 % des pixels avec un écart de plus de deux niveaux RGB.
+
+### Mesures appariées du parcours adaptatif
+
+RX 9070, Adrenalin 26.11.2 LLPC, BLAS/TLAS, 3840 × 2160 native. FSR, Frame Generation et VSync désactivés. Battlefield 6 était fermé et Wallpaper Engine en pause. Les séries emploient le même profil d'ombres à huit taps et seize rayons initiaux. Les captures des essais courts correspondent à la trame de simulation 93 et celles des essais longs à la trame 633.
+
+| Trames | Trajectoire et ordre | GPU direct (ms) | GPU adaptatif (ms) | Gain GPU (ms) | Pixels avec écart RGB > 2 |
+|---:|---|---:|---:|---:|---:|
+| 60 | Normale, aller | 32,236 | 31,263 | 0,972 | 0,00268 % |
+| 60 | ×2,5, aller | 27,707 | 27,105 | 0,603 | 0,00716 % |
+| 600 | Normale, aller | 29,655 | 28,620 | 1,035 | 0,00781 % |
+| 600 | Normale, retour | 29,737 | 28,052 | 1,685 | 0,00781 % |
+| 600 | ×2,5, aller | 31,099 | 30,149 | 0,950 | 0,00764 % |
+| 600 | ×2,5, retour | 31,059 | 30,169 | 0,890 | 0,00764 % |
+
+Les valeurs GPU sont des médianes. La passe fusionnée coûte 2,83 à 2,88 ms sur les séries longues. La somme des médianes de classification, préparation indirecte et traçage du direct va de 3,64 à 3,75 ms. Le diagnostic séparé à la trame 30 observe 3 064 intersections écran sur 6 859 865 rayons actifs en vitesse normale et 3 581 sur 7 899 246 à ×2,5, soit environ 0,045 % dans chaque cas. Le gain mesuré se situe surtout dans la passe fusionnée et la baisse du travail intermédiaire, avec peu de requêtes matérielles éliminées.
+
+Le seuil RGB est respecté sur toutes les captures comparées. Sur la série longue normale en ordre inverse, les FPS moyens passent de 33,30 à 31,56 malgré le gain GPU. Les trois autres séries longues augmentent en FPS moyens. La comparaison qualifie les captures alignées de ce quartier humide et les deux trajectoires testées.
 
 ## Limites du port
 

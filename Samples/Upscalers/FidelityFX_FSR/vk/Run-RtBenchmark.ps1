@@ -14,7 +14,7 @@ param(
     [ValidateRange(0,10000)][int]$ShadowSurveyFrame = 0,
     [switch]$RawShadowMask, [switch]$ShadowCenterRay,
     [switch]$HybridReflections,
-    [ValidateSet('legacy','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march')][string]$ReflectionMode = 'legacy',
+    [ValidateSet('legacy','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march','adaptive-screen')][string]$ReflectionMode = 'legacy',
     [ValidateRange(1,32)][int]$ReflectionSamples = 1,
     [ValidateRange(0,10000)][int]$ReflectionSurveyFrame = 0,
     [string]$ReflectionDenoiserBridge,
@@ -61,10 +61,10 @@ if (($ShadowDenoiser -or $ShadowClassifier) -and !(Test-Path -LiteralPath (Join-
 if (($HybridReflections -or $ReflectionMode -ne 'legacy') -and ($Fsr -or $FsrNativeAA -or $ReflectionRange -eq 0 -or $Width -lt 64 -or $Height -lt 64)) {
     throw 'The experimental hybrid reflections require native resolution and enabled reflections.'
 }
-if ($ReflectionMode -in 'queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march' -and $ReflectionSamples -ne 1) {
+if ($ReflectionMode -in 'queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march','adaptive-screen' -and $ReflectionSamples -ne 1) {
     throw 'The queued hybrid path currently supports one sample per pixel.'
 }
-if ($ReflectionSurveyFrame -and ($ReflectionMode -notin 'queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march' -or
+if ($ReflectionSurveyFrame -and ($ReflectionMode -notin 'queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march','adaptive-screen' -or
     !$Motion -or $ReflectionSurveyFrame -gt $Frames)) { throw 'Reflection surveys require an eligible queued benchmark frame.' }
 if ($ReflectionMode -like 'filtered*') {
     if (!$ReflectionDenoiserBridge) { throw 'Provide the Vulkan Reflection Denoiser bridge DLL.' }
@@ -173,9 +173,13 @@ try {
     if ($ShadowClassifier -and ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX Shadow Classifier dispatch' } | Select-Object -First 1)) {
         throw 'FidelityFX classifier timings are missing.'
     }
-    if (($HybridReflections -or $ReflectionMode -in 'hybrid','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march') -and
+    if ($ReflectionMode -ne 'adaptive-screen' -and ($HybridReflections -or $ReflectionMode -in 'hybrid','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march') -and
         ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'FidelityFX reflection depth hierarchy' } | Select-Object -First 1)) {
         throw 'FidelityFX reflection hierarchy timings are missing.'
+    }
+    if ($ReflectionMode -eq 'adaptive-screen' -and
+        ($data.FrameTimings | Where-Object { !$_.gpu_pass_ms.'HSR classify and trace' } | Select-Object -First 1)) {
+        throw 'Fused adaptive HSR timings are missing.'
     }
     if ($ReflectionMode -ne 'legacy' -and !(Select-String -LiteralPath "$bin/Cauldron.log" -SimpleMatch 'HSR geometry table:' -Quiet)) {
         throw 'The renderer did not initialize the reflection geometry table.'

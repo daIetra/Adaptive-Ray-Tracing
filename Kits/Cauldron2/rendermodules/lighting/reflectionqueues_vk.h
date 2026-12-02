@@ -18,10 +18,11 @@ struct LightingRenderModule::VkReflectionQueues
     const uint32_t surveyFrame;
     const uint32_t samples;
     const bool hybrid;
+    const bool dense;
     bool surveyed = false;
 
-    VkReflectionQueues(bool useScreen, bool fused, uint32_t raySamples, uint32_t survey)
-        : surveyFrame(survey), samples(raySamples), hybrid(useScreen)
+    VkReflectionQueues(bool useScreen, bool fused, bool denseDispatch, uint32_t raySamples, uint32_t survey)
+        : surveyFrame(survey), samples(raySamples), hybrid(useScreen), dense(denseDispatch)
     {
         const auto& res = GetFramework()->GetResolutionInfo();
         auto desc = TextureDesc::Tex2D(L"HSR radiance and distance", ResourceFormat::RGBA16_FLOAT,
@@ -34,22 +35,26 @@ struct LightingRenderModule::VkReflectionQueues
         buffer.Flags = ResourceFlags::AllowUnorderedAccess;
         buffer.Name = L"HSR counters";
         buffer.Size = static_cast<uint32_t>(countBytes);
-        counts = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::CopyDest);
-        buffer.Name = L"HSR active pixels";
-        const auto resize = +[](BufferDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
-            resized.Size = w * h * resized.Stride;
-        };
-        resize(buffer, 0, 0, res.RenderWidth, res.RenderHeight);
-        active = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::UnorderedAccess, resize);
-        if (useScreen && !fused)
+        if (!dense || surveyFrame)
+            counts = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::CopyDest);
+        if (!dense)
         {
-            buffer.Name = L"HSR hardware fallback pixels";
-            misses = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::UnorderedAccess, resize);
+            buffer.Name = L"HSR active pixels";
+            const auto resize = +[](BufferDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
+                resized.Size = w * h * resized.Stride;
+            };
+            resize(buffer, 0, 0, res.RenderWidth, res.RenderHeight);
+            active = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::UnorderedAccess, resize);
+            if (useScreen && !fused)
+            {
+                buffer.Name = L"HSR hardware fallback pixels";
+                misses = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::UnorderedAccess, resize);
+            }
+            buffer.Name = L"HSR indirect arguments";
+            buffer.Size = 6 * sizeof(uint32_t);
+            buffer.Flags = buffer.Flags | ResourceFlags::AllowIndirect;
+            arguments = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::IndirectArgument);
         }
-        buffer.Name = L"HSR indirect arguments";
-        buffer.Size = 6 * sizeof(uint32_t);
-        buffer.Flags = buffer.Flags | ResourceFlags::AllowIndirect;
-        arguments = GetDynamicResourcePool()->CreateBuffer(&buffer, ResourceState::IndirectArgument);
         if (surveyFrame)
         {
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -81,10 +86,10 @@ struct LightingRenderModule::VkReflectionQueues
 
     void AddBindings(RootSignatureDesc& desc) const
     {
-        desc.AddBufferUAVSet(7, ShaderBindStage::Compute, 1);
-        desc.AddBufferUAVSet(8, ShaderBindStage::Compute, 1);
+        if (counts) desc.AddBufferUAVSet(7, ShaderBindStage::Compute, 1);
+        if (active) desc.AddBufferUAVSet(8, ShaderBindStage::Compute, 1);
         if (misses) desc.AddBufferUAVSet(9, ShaderBindStage::Compute, 1);
-        desc.AddBufferUAVSet(10, ShaderBindStage::Compute, 1);
+        if (arguments) desc.AddBufferUAVSet(10, ShaderBindStage::Compute, 1);
         desc.AddTextureUAVSet(11, ShaderBindStage::Compute, 1);
         desc.AddTextureSRVSet(resultSlot, ShaderBindStage::Compute, 1);
         if (filter)
@@ -98,10 +103,10 @@ struct LightingRenderModule::VkReflectionQueues
 
     void Bind(ParameterSet* set) const
     {
-        set->SetBufferUAV(counts, 7);
-        set->SetBufferUAV(active, 8);
+        if (counts) set->SetBufferUAV(counts, 7);
+        if (active) set->SetBufferUAV(active, 8);
         if (misses) set->SetBufferUAV(misses, 9);
-        set->SetBufferUAV(arguments, 10);
+        if (arguments) set->SetBufferUAV(arguments, 10);
         set->SetTextureUAV(raw, ViewDimension::Texture2D, 11);
         set->SetTextureSRV(filter ? filter->output : raw, ViewDimension::Texture2D, resultSlot);
         if (filter)
@@ -124,10 +129,37 @@ struct LightingRenderModule::VkReflectionQueues
             std::vector<const wchar_t*> options{L"-enable-16bit-types"};
             return Pipeline(PipelineObject::CreatePipelineObject(name, desc, &options));
         };
+        if (dense)
+        {
+            world = pipeline(L"TraceAdaptiveReflectionCS");
+            return;
+        }
         classify = pipeline(L"ClassifyReflectionPixelsCS");
         prepare = pipeline(L"PrepareReflectionIndirectCS");
         if (misses) screen = pipeline(L"IntersectReflectionScreenCS");
         world = pipeline(L"IntersectReflectionWorldCS");
+    }
+
+    void FinishCounters(CommandList* commands)
+    {
+        if (!counts) return;
+        constexpr auto write = ResourceState::UnorderedAccess;
+        const auto cmd = commands->GetImpl()->VKCmdBuffer();
+        auto counterState = write;
+        if (surveyFrame && !surveyed && GetFramework()->GetBenchmarkSimulationFrame() == surveyFrame)
+        {
+            GPUScopedProfileCapture marker(commands, L"HSR survey");
+            counterState = ResourceState::CopySource;
+            auto copy = Barrier::Transition(counts->GetResource(), write, counterState);
+            ResourceBarrier(commands, 1, &copy);
+            const VkBufferCopy region{0, 0, countBytes};
+            vkCmdCopyBuffer(cmd, counts->GetResource()->GetImpl()->GetBuffer(), readback, 1, &region);
+            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+            surveyed = true;
+        }
+        auto reset = Barrier::Transition(counts->GetResource(), counterState, ResourceState::CopyDest);
+        ResourceBarrier(commands, 1, &reset);
     }
 
     void Execute(CommandList* commands, ParameterSet* parameters, uint32_t width, uint32_t height)
@@ -140,6 +172,24 @@ struct LightingRenderModule::VkReflectionQueues
         constexpr auto write = ResourceState::UnorderedAccess;
         constexpr auto read = ResourceState::NonPixelShaderResource;
         const auto vkBuffer = [](const Buffer* buffer) { return buffer->GetResource()->GetImpl()->GetBuffer(); };
+        if (dense)
+        {
+            GPUScopedProfileCapture marker(commands, L"HSR classify and trace");
+            auto toWrite = Barrier::Transition(raw->GetResource(), read, write);
+            ResourceBarrier(commands, 1, &toWrite);
+            if (counts)
+            {
+                vkCmdFillBuffer(cmd, vkBuffer(counts), 0, countBytes, 0);
+                auto ready = Barrier::Transition(counts->GetResource(), ResourceState::CopyDest, write);
+                ResourceBarrier(commands, 1, &ready);
+            }
+            bind(world);
+            Dispatch(commands, DivideRoundingUp(width, 8u), DivideRoundingUp(height, 8u), 1);
+            auto visible = Barrier::Transition(raw->GetResource(), write, read);
+            ResourceBarrier(commands, 1, &visible);
+            FinishCounters(commands);
+            return;
+        }
         {
             GPUScopedProfileCapture marker(commands, L"HSR classify and clear");
             vkCmdFillBuffer(cmd, vkBuffer(counts), 0, countBytes, 0);
@@ -205,21 +255,7 @@ struct LightingRenderModule::VkReflectionQueues
             auto visible = Barrier::Transition(raw->GetResource(), write, read);
             ResourceBarrier(commands, 1, &visible);
         }
-        auto counterState = write;
-        if (surveyFrame && !surveyed && GetFramework()->GetBenchmarkSimulationFrame() == surveyFrame)
-        {
-            GPUScopedProfileCapture marker(commands, L"HSR survey");
-            counterState = ResourceState::CopySource;
-            auto copy = Barrier::Transition(counts->GetResource(), write, counterState);
-            ResourceBarrier(commands, 1, &copy);
-            const VkBufferCopy region{0, 0, countBytes};
-            vkCmdCopyBuffer(cmd, vkBuffer(counts), readback, 1, &region);
-            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
-            surveyed = true;
-        }
-        auto reset = Barrier::Transition(counts->GetResource(), counterState, ResourceState::CopyDest);
-        ResourceBarrier(commands, 1, &reset);
+        FinishCounters(commands);
         if (filter) filter->Execute(commands, raw, width, height);
     }
 };
