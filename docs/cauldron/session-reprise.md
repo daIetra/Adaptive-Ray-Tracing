@@ -2,6 +2,8 @@
 
 ## Reprise RT-MLAS
 
+- Audit du parcours Vulkan. Le flag pipeline AMDX est réservé aux modes pouvant utiliser un MDLAS. Sur le quartier humide à 4K native, la correction gagne 2,143 et 1,954 ms GPU sur 600 trames dans les deux ordres, sans dépassement du seuil RGB. Les désassemblages montrent l'effet du flag sur les VGPR et le code des requêtes. Le natif reste plus lent que la référence classique corrigée sur le quartier dense. Voir le [rapport de diagnostic RT-MLAS](rt-mlas-audit.md).
+
 - RX 9070 passée au pilote AMD 26.20.25.01 LLPC (Windows 32.0.32025.1005). Pour cette campagne, VK_DRIVER_FILES sélectionne le manifeste de l'ICD expérimental et les couches implicites sont désactivées. Exiger une instance MDLAS effective dans les exports en plus de la version de pilote.
 - Le mode classic-refit est une option Vulkan validée sur le quartier humide HSR à 4K native. Deux ordres de 600 trames donnent 0,534 et 0,157 ms de gain GPU face à classic, avec zéro pixel au-delà de deux niveaux RGB sur les deux captures. Le profil de production reste classic.
 - Le prototype hybride économise 41,0 % de mémoire de résultat TLAS + MDLAS mais ne réduit pas le GPU de façon reproductible face à classic-refit. Son code expérimental et les exports restent disponibles dans l'archive de preuves de la campagne. Consulter le [rapport RT-MLAS](rt-mlas-results.md) avant de refaire ces essais.

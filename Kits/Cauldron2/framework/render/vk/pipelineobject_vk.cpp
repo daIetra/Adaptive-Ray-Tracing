@@ -363,7 +363,11 @@ namespace cauldron
         VkComputePipelineCreateInfo pipelineInfo = {};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
-        if (pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
+        const auto& layout = GetConfig()->RayTracingLayout;
+        // The AMDX flag changes the compiled traversal code even when all instances reference BLASes.
+        // The switch layout can publish either TLAS at runtime, so its pipelines must accept MDLAS.
+        const bool mayTraceMdlas = layout == "native" || layout == "adaptive" || layout == "switch";
+        if (mayTraceMdlas && pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
         {
             flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX;
             pipelineInfo.pNext = &flags2;
