@@ -25,6 +25,7 @@
 #include "pipelinedesc_vk.h"
 #include "pipelineobject_vk.h"
 #include "rootsignature_vk.h"
+#include "rtresources_vk.h"
 #include "vk_amdx_multi_level_acceleration_structure.h"
 
 #include "../shaderbuilder.h"
@@ -366,8 +367,7 @@ namespace cauldron
         const auto& layout = GetConfig()->RayTracingLayout;
         // The AMDX flag changes the compiled traversal code even when all instances reference BLASes.
         // The switch layout can publish either TLAS at runtime, so its pipelines must accept MDLAS.
-        const bool mayTraceMdlas = layout == "native" || layout == "adaptive" || layout == "switch";
-        if (mayTraceMdlas && pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
+        if (LayoutMayTraceMdlas(layout) && pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
         {
             flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX;
             pipelineInfo.pNext = &flags2;

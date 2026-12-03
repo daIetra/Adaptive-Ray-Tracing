@@ -35,7 +35,10 @@
 #include "../../core/scene.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -74,6 +77,63 @@ namespace cauldron
                                   std::min<size_t>(65536, size - offset), bytes + offset);
             AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                       VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT);
+        }
+
+        struct Bounds
+        {
+            static constexpr float Infinity = std::numeric_limits<float>::infinity();
+            std::array<float, 3> lower{Infinity, Infinity, Infinity};
+            std::array<float, 3> upper{-Infinity, -Infinity, -Infinity};
+
+            void Include(const Bounds& other)
+            {
+                for (size_t axis = 0; axis < 3; ++axis)
+                {
+                    lower[axis] = (std::min)(lower[axis], other.lower[axis]);
+                    upper[axis] = (std::max)(upper[axis], other.upper[axis]);
+                }
+            }
+
+            Bounds Transform(const VkTransformMatrixKHR& transform) const
+            {
+                Bounds result;
+                for (size_t row = 0; row < 3; ++row)
+                {
+                    result.lower[row] = result.upper[row] = transform.matrix[row][3];
+                    for (size_t col = 0; col < 3; ++col)
+                    {
+                        const float a = transform.matrix[row][col] * lower[col];
+                        const float b = transform.matrix[row][col] * upper[col];
+                        result.lower[row] += (std::min)(a, b);
+                        result.upper[row] += (std::max)(a, b);
+                    }
+                }
+                return result;
+            }
+
+            float ProjectedArea() const
+            {
+                const float x = upper[0] - lower[0];
+                const float y = upper[1] - lower[1];
+                const float z = upper[2] - lower[2];
+                return x * y + x * z + y * z;
+            }
+        };
+
+        Bounds MeshBounds(const Mesh& mesh)
+        {
+            Bounds result;
+            for (uint32_t i = 0; i < mesh.GetNumSurfaces(); ++i)
+            {
+                const auto* surface = mesh.GetSurface(i);
+                if (surface->HasTranslucency())
+                    continue;
+                const auto center = surface->Center();
+                const auto radius = surface->Radius();
+                result.Include({{center.getX() - radius.getX(), center.getY() - radius.getY(), center.getZ() - radius.getZ()},
+                                {center.getX() + radius.getX(), center.getY() + radius.getY(), center.getZ() + radius.getZ()}});
+            }
+            return result;
         }
 
         VkAccelerationStructureGeometryKHR InstanceGeometry(const Buffer* input)
@@ -151,7 +211,8 @@ namespace cauldron
     void BLASInternal::AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions)
     {
         // A skinned mesh has a rest-pose BLAS and a separate BLAS backed by its skinned vertices.
-        m_AllowRefit = GetConfig()->RayTracingLayout == "classic-refit" &&
+        const auto& layout = GetConfig()->RayTracingLayout;
+        m_AllowRefit = (layout == "classic-refit" || layout == "hybrid-refit") &&
                        pMesh->HasAnimatedBlas() && pMesh->GetStaticBlas() != this;
         VkAccelerationStructureGeometryKHR desc;
         desc.sType        = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -271,7 +332,7 @@ namespace cauldron
 
     TLASInternal::TLASInternal() :
         TLAS(),
-        m_BuildFlags(GetConfig()->RayTracingLayout == "classic-refit" ?
+        m_BuildFlags((GetConfig()->RayTracingLayout == "classic-refit" || GetConfig()->RayTracingLayout == "hybrid-refit") ?
                          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR : 0)
     {
         Reserve(1);
@@ -434,6 +495,9 @@ namespace cauldron
             std::vector<const Entity*> sources;
             Instance top{};
             std::string signature;
+            Bounds localBounds;
+            float minimumDistanceSquared = std::numeric_limits<float>::infinity();
+            uint64_t lastPackedFrame = 0;
         };
         struct Entry
         {
@@ -460,6 +524,7 @@ namespace cauldron
             std::unique_ptr<Entry> entry;
         };
         std::map<const Entity*, Group> groups;
+        std::unordered_map<VkDeviceAddress, Bounds> meshBounds;
         std::vector<Group*> candidates;
         Requests requests;
         std::unordered_map<std::string, std::unique_ptr<Entry>> entries;
@@ -665,8 +730,9 @@ namespace cauldron
         CPUScopedProfileCapture layoutMarker(L"RT layout selection and submission");
         const auto& mode = GetConfig()->RayTracingLayout;
         const bool adaptive = mode == "adaptive";
+        const bool hybridRefit = mode == "hybrid-refit";
         const bool native = mode == "native" || (mode == "switch" && (m_Mdlas->frame / 90) % 2);
-        const bool selectGroups = (native || adaptive) && GetDevice()->GetImpl()->SupportsMdlas();
+        const bool selectGroups = (native || adaptive || hybridRefit) && GetDevice()->GetImpl()->SupportsMdlas();
         if (mode == "switch")
         {
             if (selectGroups && !m_SwitchPackedTlas)
@@ -686,6 +752,7 @@ namespace cauldron
             m_Mdlas->entries.clear();
             m_Mdlas->requests.clear();
             m_Mdlas->groups.clear();
+            m_Mdlas->meshBounds.clear();
             m_Mdlas->retired.clear();
             m_Mdlas->allocated = 0;
             static_cast<TLASInternal*>(m_ClassicTlas.get())->RequireRebuild();
@@ -721,6 +788,9 @@ namespace cauldron
                     auto& group = m_Mdlas->groups[asInstance.Group];
                     group.incoming.push_back(instance);
                     group.sources.push_back(asInstance.Source);
+                    auto& meshBounds = m_Mdlas->meshBounds;
+                    if (hybridRefit && meshBounds.find(address) == meshBounds.end())
+                        meshBounds.emplace(address, MeshBounds(*asInstance.Mesh));
                 }
                 else
                     tlas->AddInstance(instance);
@@ -788,6 +858,23 @@ namespace cauldron
                 for (const auto& leaf : flat) tlas->AddInstance(leaf);
                 continue;
             }
+            if (hybridRefit)
+            {
+                group.localBounds = {};
+                float childArea = 0;
+                for (const auto& leaf : relative)
+                {
+                    const auto child = m_Mdlas->meshBounds.at(leaf.accelerationStructureReference).Transform(leaf.transform);
+                    group.localBounds.Include(child);
+                    childArea += child.ProjectedArea();
+                }
+                const float area = group.localBounds.ProjectedArea();
+                const float savedLeaves = static_cast<float>(relative.size() - 1);
+                group.minimumDistanceSquared =
+                    std::isfinite(area) && area > 0 && area <= 1.75f * childArea
+                        ? 96.f * area / savedLeaves
+                        : std::numeric_limits<float>::infinity();
+            }
             std::sort(relative.begin(), relative.end(), [](const Instance& a, const Instance& b) {
                 return memcmp(&a, &b, sizeof(Instance)) < 0;
             });
@@ -809,8 +896,26 @@ namespace cauldron
             const float dz = transform[2][3] - camera.getZ();
             auto& request = requests.at(candidate->signature);
             const auto repetition = request.repeat;
-            const bool eligible = native || (repetition >= 4 && candidate->relative.size() >= 3 &&
-                                               (repetition >= 32 || dx * dx + dz * dz >= 24.f * 24.f));
+            bool eligible = native || (adaptive && repetition >= 4 && candidate->relative.size() >= 3 &&
+                                       (repetition >= 32 || dx * dx + dz * dz >= 24.f * 24.f));
+            if (hybridRefit && repetition >= 8 && candidate->relative.size() >= 3 &&
+                std::isfinite(candidate->minimumDistanceSquared))
+            {
+                const std::array<float, 3> eye{camera.getX(), camera.getY(), camera.getZ()};
+                float distanceSquared = 0;
+                for (size_t axis = 0; axis < eye.size(); ++axis)
+                {
+                    const float localEye = eye[axis] - transform[axis][3];
+                    const float outside = (std::max)({candidate->localBounds.lower[axis] - localEye, 0.f,
+                                                      localEye - candidate->localBounds.upper[axis]});
+                    distanceSquared += outside * outside;
+                }
+                // A successfully packed group uses the exit threshold on the next frame.
+                const bool wasPacked = m_Mdlas->frame > 0 && candidate->lastPackedFrame == m_Mdlas->frame;
+                const float minimumDistance = 92.f * (wasPacked ? 0.8f : 1.f);
+                eligible = distanceSquared >= (std::max)(minimumDistance * minimumDistance,
+                                                          candidate->minimumDistanceSquared);
+            }
             if (eligible && !request.resolved)
             {
                 request.resolved = true;
@@ -824,6 +929,8 @@ namespace cauldron
                 top.accelerationStructureReference = request.address;
                 top.flags = 0;
                 tlas->AddInstance(top);
+                if (hybridRefit)
+                    candidate->lastPackedFrame = m_Mdlas->frame + 1;
                 ++packed;
                 packedLeaves += static_cast<uint32_t>(candidate->relative.size());
             }

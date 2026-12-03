@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Output,
-    [ValidateSet('classic','native','adaptive','classic-refit','switch')][string]$Layout = 'classic',
+    [ValidateSet('classic','native','adaptive','classic-refit','hybrid-refit','switch')][string]$Layout = 'classic',
     [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 240,
     [switch]$Fsr, [switch]$FsrNativeAA, [switch]$FsrNoSharpening, [switch]$Capture,
     [ValidateRange(0,48)][int]$ShadowRays = 1,

@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string[]]$Scene,
     [Parameter(Mandatory)][string]$Bridge,
     [ValidateSet('off','legacy','legacy-hybrid','direct','hybrid','queued-direct','queued','guarded','filtered','filtered-2d','filtered-guarded','filtered-fused','fused','selective','short-march','adaptive-screen')][string[]]$Modes = @('queued-direct','queued','guarded'),
-    [ValidateSet('classic','native','adaptive','classic-refit')][string[]]$Layouts = @('classic'),
+    [ValidateSet('classic','native','adaptive','classic-refit','hybrid-refit')][string[]]$Layouts = @('classic'),
     [ValidateRange(1,32)][int]$Samples = 1,
     [ValidateRange(32,1200)][int]$Frames = 60,
     [ValidateRange(0.25,4)][double]$MotionScale = 1.0,

@@ -28,9 +28,15 @@
 
 #include <vulkan/vulkan.h>
 #include <memory>
+#include <string_view>
 
 namespace cauldron
 {
+
+    inline bool LayoutMayTraceMdlas(std::string_view layout)
+    {
+        return layout == "native" || layout == "adaptive" || layout == "hybrid-refit" || layout == "switch";
+    }
 
     class Mesh;
     class Buffer;

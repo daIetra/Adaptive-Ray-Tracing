@@ -790,8 +790,7 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
 #if defined(_VK)
         psoDesc.GetImpl()->m_AllowMdlas = true;
         const auto& layout = GetConfig()->RayTracingLayout;
-        if ((layout == "native" || layout == "adaptive" || layout == "switch") &&
-            GetDevice()->GetImpl()->SupportsMdlas())
+        if (LayoutMayTraceMdlas(layout) && GetDevice()->GetImpl()->SupportsMdlas())
             defineList.emplace(L"RT_COMPLETE_TRIANGLE_RAY_QUERY", L"1");
         if (m_pReflectionMaterials)
         {
