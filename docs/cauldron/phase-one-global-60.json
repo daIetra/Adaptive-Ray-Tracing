@@ -1,0 +1,176 @@
+{
+  "protocol": {
+    "resolution": [
+      3840,
+      2160
+    ],
+    "frames": 60,
+    "terminal_simulation_frame": 93,
+    "upscaling": false,
+    "frame_generation": false,
+    "vsync": false,
+    "camera_step_s": 0.016666666666666666,
+    "motion_scale": 1.0,
+    "classifier_taps": 8,
+    "classifier_tile_guard": 2,
+    "initial_shadow_rays": 16,
+    "secondary_shadow_rays": 40,
+    "refine_radius_px": 3,
+    "recheck_classified": true,
+    "reflections": "adaptive-screen",
+    "reflection_samples": 1,
+    "animate_samples": true,
+    "max_rgb_channel_delta_for_match": 2,
+    "max_fraction_outside_rgb_gate": 0.001
+  },
+  "platform": {
+    "gpu": "AMD Radeon RX 9070 16 GB",
+    "cpu": "AMD Ryzen 9 7900X",
+    "memory": "32 GB DDR5",
+    "os": "Windows 11 Pro build 26300",
+    "api": "Vulkan",
+    "driver": "Adrenalin 26.20.25.01 (LLPC)"
+  },
+  "input_sha256": {
+    "district.gltf": "1ACA84B5AF8CBDA5A8C0A8544728B80905093B67D0646169357E47FD4F535570",
+    "character.gltf": "310DBD407D1A276C813E77DD8C7F3ABC059D573743955F473B0E82F89592052D",
+    "eight-tap bridge": "3EA42879BF8DCB585560AC6649ECE9448153C245FA7B23881ADAF3E40796662E",
+    "runtime executable": "3B234E1C801BEB016AEB4E26FE86A68280475FBC0422D5E4BC65DC2975907DED",
+    "district dependencies": {
+      "district.bin": "910AFAFD04EA9649946BCA7BB4EAB18F25F62D160E608BD9365C088851A8241F"
+    },
+    "character dependencies": {
+      "character.bin": "33AD572FC17E689AF08520CDC17914F4800FF147CE9B658C5A71DACA38E3CDF5",
+      "character-image-0.jpg": "35D278C7B7B0B9E22881B2C435E41CE8659F230C776EF8780B4A5087ABBEFAA1"
+    }
+  },
+  "cases": {
+    "classic-refit-adaptive-screen-1": {
+      "cache_key": "AA8E0A8B1ACFFAD0641C567C1222646F810A148324B10C0391CCE41B0121E404",
+      "capture_sha256": "EF01DD3ABCCBF3986639472250085971F089FDC16CE68AB06C559164F5235DBF",
+      "raw_timings_sha256": "00C8DF2A3507BEEC4F8DD0C1F676A570029FE3F4C15D580B53408D57F4F2DE5B",
+      "performance": {
+        "frames": 60,
+        "fps_mean": 31.004244532750278,
+        "fps_1pct_low": 25.188536193407657,
+        "fps_0_1pct_low": 25.188536193407657,
+        "cpu_span_median_ms": 31.666649999999997,
+        "wall_median_ms": 31.66565,
+        "gpu_span_median_ms": 31.51162,
+        "selection_cpu_median_ms": 0.24435,
+        "vram_median_mib": 2436.4296875,
+        "vram_peak_mib": 2469.9296875,
+        "blas_events": 60,
+        "blas_event_median_ms": 0.03938,
+        "blas_event_max_ms": 0.2486,
+        "mdlas_events": 0,
+        "mdlas_event_median_ms": null,
+        "mdlas_event_max_ms": null,
+        "tlas_events": 60,
+        "tlas_event_median_ms": 0.15655999999999998,
+        "tlas_event_max_ms": 0.24259999999999998,
+        "lighting_events": 60,
+        "lighting_event_median_ms": 24.442,
+        "lighting_event_max_ms": 29.20316,
+        "fsr_events": 0,
+        "fsr_event_median_ms": null,
+        "fsr_event_max_ms": null,
+        "transition_events": 0,
+        "transition_event_median_ms": null,
+        "transition_event_max_ms": null,
+        "simulation_end": 93,
+        "shadow_pass_median_ms": {
+          "Multisample shadow ray queries": 0.245,
+          "Custom shadow reconstruction": 0.3409,
+          "FidelityFX Shadow Classifier dispatch": 0.13144,
+          "FidelityFX classifier indirect arguments": 0.0015999999999999999,
+          "FidelityFX classifier tile scatter": 0.0036,
+          "RT lighting dispatch": 24.442
+        },
+        "reflection_pass_ms": {
+          "HSR classify and trace": 2.86226
+        },
+        "mdlas_extension_missing": false,
+        "layout": {
+          "requested": "classic-refit",
+          "frame": 1980,
+          "blas_leaves": 6159,
+          "tlas_instances": 6159,
+          "mdlas_instances": 0,
+          "cached_mdlas": 0,
+          "mdlas_bytes": 0,
+          "tlas_bytes": 2209408
+        }
+      }
+    },
+    "hybrid-refit-adaptive-screen-1": {
+      "cache_key": "F49EC0B08B08CA5E9F56235C57C9C33342B881F938033F20B9FE1DBC6B057781",
+      "capture_sha256": "EF01DD3ABCCBF3986639472250085971F089FDC16CE68AB06C559164F5235DBF",
+      "raw_timings_sha256": "2B7BFCB97ABA1843DBABC83734E68BCFE74246909268EB88902865AE338DB07D",
+      "performance": {
+        "frames": 60,
+        "fps_mean": 29.206530132304124,
+        "fps_1pct_low": 22.455207474889466,
+        "fps_0_1pct_low": 22.455207474889466,
+        "cpu_span_median_ms": 33.35835,
+        "wall_median_ms": 33.64765,
+        "gpu_span_median_ms": 33.295739999999995,
+        "selection_cpu_median_ms": 0.9643999999999999,
+        "vram_median_mib": 2427.2421875,
+        "vram_peak_mib": 2482.4296875,
+        "blas_events": 60,
+        "blas_event_median_ms": 0.04,
+        "blas_event_max_ms": 0.39348,
+        "mdlas_events": 60,
+        "mdlas_event_median_ms": 0.02394,
+        "mdlas_event_max_ms": 0.20536,
+        "tlas_events": 60,
+        "tlas_event_median_ms": 0.12897999999999998,
+        "tlas_event_max_ms": 0.18596,
+        "lighting_events": 60,
+        "lighting_event_median_ms": 25.9345,
+        "lighting_event_max_ms": 28.97836,
+        "fsr_events": 0,
+        "fsr_event_median_ms": null,
+        "fsr_event_max_ms": null,
+        "transition_events": 0,
+        "transition_event_median_ms": null,
+        "transition_event_max_ms": null,
+        "simulation_end": 93,
+        "shadow_pass_median_ms": {
+          "Multisample shadow ray queries": 0.241,
+          "Custom shadow reconstruction": 0.33399999999999996,
+          "FidelityFX Shadow Classifier dispatch": 0.12784,
+          "FidelityFX classifier indirect arguments": 0.0015999999999999999,
+          "FidelityFX classifier tile scatter": 0.0035399999999999997,
+          "RT lighting dispatch": 25.9345
+        },
+        "reflection_pass_ms": {
+          "HSR classify and trace": 2.9360999999999997
+        },
+        "mdlas_extension_missing": false,
+        "layout": {
+          "requested": "hybrid-refit",
+          "frame": 90,
+          "blas_leaves": 6159,
+          "tlas_instances": 3733,
+          "mdlas_instances": 133,
+          "cached_mdlas": 12,
+          "mdlas_bytes": 86548,
+          "tlas_bytes": 1106944
+        }
+      }
+    }
+  },
+  "quality_classic_vs_hybrid": {
+    "exact": true,
+    "pixels_gt2_fraction": 0.0,
+    "mean_max_rgb_delta": 0.0,
+    "psnr_db": null,
+    "bbox_gt2": null,
+    "luma_mae_8bit": 0,
+    "luma_rms_8bit": 0.0,
+    "luma_ssim": 1.0,
+    "passes_rgb_gate": true
+  }
+}

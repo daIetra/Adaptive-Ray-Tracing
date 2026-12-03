@@ -1,15 +1,15 @@
-# Roadmap
+# Development status
 
-- [x] Experimental native RT-MLAS, hybrid BLAS/MDLAS, static reuse
-- [x] Optimized shadow classifier and adaptive shadow refinement in test scenes
-- [x] Benchmark automation and caching
-- [ ] Resolve HSR off-screen material evaluation and validation overhead
-- [ ] Fix reflection denoiser coverage and temporal artifacts
-- [ ] Reduce MDLAS traversal overhead and investigate hybrid regressions
-- [ ] Optimize whole native pipeline: shared resources, barriers, redundant passes
-- [ ] Stabilize FSR 4.1.2 and integrate frame generation
-- [ ] Validate in real Vulkan games or engines with permission and suitable integration points
-- [ ] Investigate DirectX 12 through existing open-source translation projects (e.g. VKD3D-Proton); no universal compatibility assumed
-- [ ] Review dependency licenses, publish source and reproducible build instructions
+Phase one is closed on the Vulkan research renderer.
 
-Keep native, upscaled and generated-frame benchmarks separate.
+| Area | Status |
+|---|---|
+| Shadow Classifier and adaptive refinement | Integrated and measured separately and together. |
+| Adaptive-screen reflections | Integrated and measured against queued direct RT with the combined shadow profile. Additional reflection and denoising modes are experimental. |
+| Classic BLAS/TLAS | Default layout. Corrected `classic-refit` is the primary performance reference. |
+| Hybrid and native RT-MLAS | Available as experimental layouts. The current selective hybrid reduces structure memory and is slower on the tested full-pipeline trajectory. |
+| MDLAS refit | Retained as an experimental study. The integrated cache rebuilds recycled MDLAS allocations. |
+| Dense near-field traversal | Paused pending usable hardware profiling or new implementation details. |
+| Whole-pipeline measurement | Matched classic/hybrid screening complete. A three-way comparison with a pre-custom pipeline on the same setup remains open. |
+
+See the [phase-one validation](cauldron/phase-one-validation.md) and [technical report](cauldron/amd-rt-mlas-phase-one.md). Future work can resume from the pinned scene, driver, runtime, comparison tools and archived evidence described there.

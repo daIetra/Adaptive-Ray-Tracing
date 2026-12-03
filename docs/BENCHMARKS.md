@@ -25,3 +25,7 @@ Combined luminance SSIM 0.99970; main capture 0.06278% pixels exceeding two RGB 
 
 ## Methodology and caveats
 Screen configurations at 60–120 frames, validate at 240–300, and run final campaigns at 600–1200 frames in both orders. Record negative results. One hybrid regression increased GPU time from 16.57 to 20.96 ms. Gains across separate tests are not additive. Logical queries are not hardware traversal counters.
+
+## Phase-one full-pipeline validation
+
+The historical component studies below use their own controls. The matched current comparison enables the optimized shadows and HSR together and tests corrected classic-refit against the experimental one-TLAS hybrid assembly. See [settings, timings and reproduction](cauldron/phase-one-validation.md).

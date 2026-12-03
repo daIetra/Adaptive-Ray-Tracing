@@ -1,53 +1,22 @@
 # Adaptive Ray Tracing
 
-Experimental research project focused on improving real-time ray tracing efficiency through adaptive acceleration structures, shadow sampling and hybrid reflections.
+Adaptive Ray Tracing is a Vulkan research project built on AMD Cauldron 2. It reduces the work spent on real-time shadows, reflections and acceleration structures while preserving a measured image-quality target.
 
-**Status: early research prototype — source available on the main branch.** Results below are reported by the project author, not independently reproduced.
+## Phase one
 
-## Experimental results
+- **Shadows.** The eight-tap FidelityFX Shadow Classifier identifies uncertain pixels. Adaptive refinement starts at 16 rays for the first directional light and completes the 40-ray sequence where visibility is uncertain or conflicts with its neighborhood.
+- **Reflections.** Adaptive-screen Hybrid Stochastic Reflections (HSR) combines tile classification, a bounded screen-space trace and hardware fallback. The selected path reads the original G-buffer and avoids the separate depth pyramid and intermediate reflection queues used by other modes.
+- **Acceleration structures.** The default layout is classic BLAS/TLAS. Use corrected Vulkan `classic-refit` as the performance reference. Experimental `hybrid-refit` uses one TLAS and the same BLAS refit, placing eligible distant and repeated groups in MDLAS with distance hysteresis and a bounded pose cache. `native` and the earlier `adaptive` layout remain available.
 
-AMD Radeon RX 9070, Vulkan, native 3840 × 2160, no upscaling or frame generation. Dense urban test scene with 8,986 BLAS leaves; reflections disabled for the shadow benchmark.
+On the phase-one matched 60-frame, native 4K run with the optimized shadows and HSR enabled, `classic-refit` ran at **31.512 ms GPU, 31.00 FPS**. The experimental hybrid ran at **33.296 ms GPU, 29.21 FPS** with identical terminal RGB. It used **1.138 MiB** of TLAS and MDLAS result capacity versus **2.107 MiB** for classic. On this scene, the memory savings came with a frame-time cost. [Full-pipeline measurements and reproduction](docs/cauldron/phase-one-validation.md)
 
-| Configuration | GPU time | FPS | 1% low |
-|---|---:|---:|---:|
-| Direct ray tracing | 18.854 ms | 54.14 | 39.81 |
-| Optimized Shadow Classifier | 16.110 ms | 62.04 | 47.17 |
-| Combined adaptive shadows | 14.163 ms | 67.76 | 51.60 |
+Targeted dense near-field RT-MLAS traversal work is paused pending better profiling support or new technical information. The experimental Vulkan layout and historical findings remain available. Measurements cover one primary platform and specific scenes and trajectories. [Technical report for AMD](docs/cauldron/amd-rt-mlas-phase-one.md)
 
-The combined pipeline achieved +25.16% FPS and avoided 86.82% of measured logical ray queries on the first directional light. These results are scene-specific, not guaranteed game-wide gains.
+## Integration and reproduction
 
-## Components
+- [Build, component boundaries and benchmark commands](docs/cauldron/phase-one-validation.md)
+- [Historical benchmarks](docs/BENCHMARKS.md)
+- [Development status](docs/ROADMAP.md)
+- [Known issues](https://github.com/daletra-devs/Adaptive-Ray-Tracing/issues)
 
-- Experimental native Vulkan RT-MLAS and hybrid BLAS/MDLAS selection.
-- Static acceleration structure reuse and caching.
-- Optimized FidelityFX Shadow Classifier.
-- Adaptive Shadow Refinement (ASR), using selective additional samples.
-- Hybrid Stochastic Reflections and reflection denoising (in development).
-- Experimental FSR 4.1.2 integration.
-- Automated benchmark campaigns and result caching.
-
-## Roadmap
-
-1. Resolve HSR validation overhead, reflection denoiser artifacts and MDLAS traversal regressions.
-2. Optimize the combined native rendering pipeline.
-3. Stabilize FSR 4.1 and integrate frame generation.
-4. Validate in real Vulkan games or engines.
-5. Investigate DirectX 12 compatibility through existing open-source translation infrastructure.
-
-## Environment
-
-Ryzen 9 7900X, Radeon RX 9070 16 GB, 32 GB DDR5, Windows 11, AMD Cauldron 2, FidelityFX SDK 1.1.4 and 2.4.0, experimental AMD driver 26.20.25.01 and VK_AMDX_multi_level_acceleration_structure.
-
-## Limitations
-
-Single primary hardware configuration; experimental driver required for native RT-MLAS; MDLAS traversal can regress; reflections and FSR are not fully validated. No universal game compatibility or scientific novelty is claimed.
-
-## Licensing
-
-Built on AMD FidelityFX SDK 2.4.0 and Cauldron 2. Upstream components retain their applicable licenses and notices. This independent research project is not affiliated with AMD. Project-specific licensing and redistribution review remain pending.
-
-## Source and documentation
-
-- [Benchmarks](docs/BENCHMARKS.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
+The project retains applicable [AMD licensing](docs/license.md), [third-party notices](3rdpartynotice.md) and source headers. Obtain the experimental driver, legacy FidelityFX SDK, build dependencies and scene assets from their original distributions. This is independent research using AMD technology.
