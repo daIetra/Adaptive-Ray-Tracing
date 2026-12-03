@@ -2,6 +2,8 @@
 
 ## Reprise RT-MLAS
 
+- Parcours MDLAS proche, campagne 4K. Les partitions spatiales, Morton 8 × 8 et les deux TLAS sont écartés. Le réordonnancement de la visibilité réduit les VGPR de la passe éclairage sans gain GPU validé. La variante HSR donne des captures identiques au natif, mais aucun gain stable sur la passe modifiée en 600 trames dans les deux ordres. Le code de rendu reste celui de `46986ee`. Voir le [rapport du parcours proche](rt-mlas-near.md).
+
 - Cache MDLAS ciblé. Les signatures locales exactes sont dédupliquées par trame. Le cache recycle les allocations de poses inactives et utilise un budget en octets. L'endurance 1 200 trames avec 72 canopées déphasées confirme le recyclage après le seuil de saturation historique et maintient les MDLAS actifs.
 - Parcours proche. Un seul appel à Proceed pour les ray queries Vulkan sur triangles avec rejet du non-opaque réduit le GPU du natif historique d'environ 1,2 ms sur les deux ordres longs. Le cache et la spécialisation sont conservés. Le classique corrigé reste plus rapide sur les quartiers proches. Voir le [rapport d’optimisation ciblée](rt-mlas-targeted.md).
 
