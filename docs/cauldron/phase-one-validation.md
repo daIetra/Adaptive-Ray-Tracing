@@ -9,17 +9,17 @@ The performance reference uses the optimized shadow classifier, adaptive shadow 
 | GPU frame median, ms | 31.512 | 33.296 |
 | CPU frame median, ms | 31.667 | 33.358 |
 | Mean FPS / 1% low | 31.00 / 25.19 | 29.21 / 22.46 |
-| CPU selection and submission, ms | 0.244 | 0.729 |
-| BLAS / TLAS pass, ms | 0.039 / 0.157 | 0.039 / 0.129 |
+| CPU selection and submission, ms | 0.244 | 0.964 |
+| BLAS / TLAS pass, ms | 0.039 / 0.157 | 0.040 / 0.129 |
 | MDLAS build pass, ms | — | 0.024 |
 | Classifier / multisample shadows / reconstruction, ms | 0.131 / 0.245 / 0.341 | 0.128 / 0.241 / 0.334 |
 | RT lighting / HSR classify and trace, ms | 24.442 / 2.862 | 25.935 / 2.936 |
-| VRAM median / peak, MiB | 2,436.43 / 2,469.93 | 2,408.78 / 2,484.44 |
+| VRAM median / peak, MiB | 2,436.43 / 2,469.93 | 2,427.24 / 2,482.43 |
 | TLAS + MDLAS result capacity, MiB | 2.107 | 1.138 |
 | Active MDLAS placements at logged sample | 0 | 133 |
 | RGB pixels differing by more than two levels | Reference | 0.00000%, pixel-exact |
 
-The hybrid reduced logged result capacity by **46.0%** and the TLAS pass by **0.028 ms**. GPU frame time increased by **1.784 ms** and the 1% low fell from 25.19 to 22.46 FPS. The short result supports keeping the classic default and the hybrid opt-in. The result does not isolate a cause for the hybrid frame-time increase. The capacity excludes BLAS, scratch and AS input buffers. The log samples are periodic and are not matched to the terminal capture. Both list 6,159 BLAS leaves. The hybrid reported 3,733 TLAS instances, 12 resident MDLAS allocations, 74 cumulative recycles and zero budget blocks at its final periodic sample. VRAM is Vulkan's local heap usage estimate and varies with residency. Full precision and case fingerprints are in the [benchmark data](phase-one-global-60.json).
+The hybrid reduced logged result capacity by **46.0%** and the TLAS pass by **0.028 ms**. GPU frame time increased by **1.784 ms** and the 1% low fell from 25.19 to 22.46 FPS. The short result supports keeping the classic default and the hybrid opt-in. The result does not isolate a cause for the hybrid frame-time increase. The capacity excludes BLAS, scratch and AS input buffers. The log samples are periodic and are not matched to the terminal capture. Both list 6,159 BLAS leaves. The hybrid reported 3,733 TLAS instances, 12 resident MDLAS allocations, 74 cumulative recycles and zero budget blocks at its final periodic sample. CPU selection and submission is the median of the per-frame `layout_cpu_ms` marker. VRAM is Vulkan's local heap usage estimate. The median and peak use the same 60 measured frames in each run. Full precision and case fingerprints are in the [benchmark data](phase-one-global-60.json).
 
 ### Compatible evidence and coverage
 
