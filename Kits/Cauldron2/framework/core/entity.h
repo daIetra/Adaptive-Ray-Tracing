@@ -72,6 +72,11 @@ namespace cauldron
         Mat4& GetTransform() { return m_RootTransform; }
         const Mat4& GetTransform() const { return m_RootTransform; }
 
+#if defined(_VK)
+        const Mat4& GetRtLocalTransform() const { return m_RtLocalTransform; }
+        void SetRtLocalTransform(const Mat4& transform) { m_RtLocalTransform = transform; }
+#endif
+
         /**
          * @brief   Gets the entity's previous transform.
          */
@@ -154,6 +159,9 @@ namespace cauldron
         Entity*         m_pParent;
 
         Mat4            m_RootTransform;
+#if defined(_VK)
+        Mat4            m_RtLocalTransform = Mat4::identity();
+#endif
         Mat4            m_RootPrevTransform;
 
         std::wstring    m_Name;

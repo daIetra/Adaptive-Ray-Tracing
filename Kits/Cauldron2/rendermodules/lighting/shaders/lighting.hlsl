@@ -200,7 +200,12 @@ float TraceDirectionalShadow(float3 origin, float3 direction)
     ray.TMax = 512.0f;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> query;
     query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
+#if RT_COMPLETE_TRIANGLE_RAY_QUERY
+    // Cauldron's Vulkan AS builder emits triangles. CullNonOpaque skips shader candidates.
+    query.Proceed();
+#else
     while (query.Proceed()) {}
+#endif
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
 }
 
@@ -268,7 +273,12 @@ float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, fl
 #endif
     RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
     query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
+#if RT_COMPLETE_TRIANGLE_RAY_QUERY
+    // Cauldron's Vulkan AS builder emits triangles. CullNonOpaque skips shader candidates.
+    query.Proceed();
+#else
     while (query.Proceed()) {}
+#endif
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return 0.0f;
     const float3 hit = ray.Origin + ray.Direction * query.CommittedRayT();

@@ -164,6 +164,7 @@ namespace cauldron
         const Mat4& Transform;              ///< The mesh instance's transform.
         const BLAS* AnimatedBlas = nullptr; ///< A pointer to the animated Blas
         const Entity* Group = nullptr;
+        const Entity* Source = nullptr;
     };
 
     /**
@@ -203,7 +204,7 @@ namespace cauldron
          * @brief   Pushes a new <c><i>ASInstance</i></c> for a <c><i>Mesh</i></c> to the managed list of instances.
          */
         void PushInstance(const Mesh* pMesh, const Mat4& transform, const BLAS* animatedBlas = nullptr,
-                          const Entity* group = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas, group}); }
+                          const Entity* group = nullptr, const Entity* source = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas, group, source}); }
 
     private:
         NO_COPY(ASManager)

@@ -80,7 +80,12 @@ float3 TraceWorldReflection(RayDesc ray, float roughness, out float distance, ou
     flags = 0;
     RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
     query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
+#if RT_COMPLETE_TRIANGLE_RAY_QUERY
+    // Cauldron's Vulkan AS builder emits triangles. CullNonOpaque skips shader candidates.
+    query.Proceed();
+#else
     while (query.Proceed()) {}
+#endif
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return ReflectionEnvironment(ray.Direction, roughness);
     distance = query.CommittedRayT();

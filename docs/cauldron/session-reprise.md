@@ -2,6 +2,9 @@
 
 ## Reprise RT-MLAS
 
+- Cache MDLAS ciblé. Les signatures locales exactes sont dédupliquées par trame. Le cache recycle les allocations de poses inactives et utilise un budget en octets. L'endurance 1 200 trames avec 72 canopées déphasées confirme le recyclage après le seuil de saturation historique et maintient les MDLAS actifs.
+- Parcours proche. Un seul appel à Proceed pour les ray queries Vulkan sur triangles avec rejet du non-opaque réduit le GPU du natif historique d'environ 1,2 ms sur les deux ordres longs. Le cache et la spécialisation sont conservés. Le classique corrigé reste plus rapide sur les quartiers proches. Voir le [rapport d’optimisation ciblée](rt-mlas-targeted.md).
+
 - Audit du parcours Vulkan. Le flag pipeline AMDX est réservé aux modes pouvant utiliser un MDLAS. Sur le quartier humide à 4K native, la correction gagne 2,143 et 1,954 ms GPU sur 600 trames dans les deux ordres, sans dépassement du seuil RGB. Les désassemblages montrent l'effet du flag sur les VGPR et le code des requêtes. Le natif reste plus lent que la référence classique corrigée sur le quartier dense. Voir le [rapport de diagnostic RT-MLAS](rt-mlas-audit.md).
 
 - RX 9070 passée au pilote AMD 26.20.25.01 LLPC (Windows 32.0.32025.1005). Pour cette campagne, VK_DRIVER_FILES sélectionne le manifeste de l'ICD expérimental et les couches implicites sont désactivées. Exiger une instance MDLAS effective dans les exports en plus de la version de pilote.

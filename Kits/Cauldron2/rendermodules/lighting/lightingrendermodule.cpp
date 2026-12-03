@@ -789,6 +789,10 @@ void LightingRenderModule::Init([[maybe_unused]] const json& initData)
         defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
 #if defined(_VK)
         psoDesc.GetImpl()->m_AllowMdlas = true;
+        const auto& layout = GetConfig()->RayTracingLayout;
+        if ((layout == "native" || layout == "adaptive" || layout == "switch") &&
+            GetDevice()->GetImpl()->SupportsMdlas())
+            defineList.emplace(L"RT_COMPLETE_TRIANGLE_RAY_QUERY", L"1");
         if (m_pReflectionMaterials)
         {
             defineList.emplace(L"RT_REFLECTION_WORLD", L"1");

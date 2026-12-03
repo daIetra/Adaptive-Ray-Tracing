@@ -1594,6 +1594,9 @@ namespace cauldron
                     transform = translationMatrix * rotationMatrix * scaleMatrix;
                 }
 
+#if defined(_VK)
+                pNewEntity->SetRtLocalTransform(transform);
+#endif
                 // Process hierarchy (used for non animated models)
                 if (pParentEntity)
                     pNewEntity->SetTransform(pParentEntity->GetTransform() * transform);
