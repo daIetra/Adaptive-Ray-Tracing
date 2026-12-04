@@ -2,7 +2,7 @@
 
 Adaptive Ray Tracing is a Vulkan research project built on AMD Cauldron 2. It reduces the work spent on real-time shadows, reflections and acceleration structures while preserving a measured image-quality target.
 
-## Phase one
+## Cauldron Vulkan
 
 - **Shadows.** The eight-tap FidelityFX Shadow Classifier identifies uncertain pixels. Adaptive refinement starts at 16 rays for the first directional light and completes the 40-ray sequence where visibility is uncertain or conflicts with its neighborhood.
 - **Reflections.** Adaptive-screen Hybrid Stochastic Reflections (HSR) combines tile classification, a bounded screen-space trace and hardware fallback. The selected path reads the original G-buffer and avoids the separate depth pyramid and intermediate reflection queues used by other modes.
@@ -10,13 +10,19 @@ Adaptive Ray Tracing is a Vulkan research project built on AMD Cauldron 2. It re
 
 On the phase-one matched 60-frame, native 4K run with the optimized shadows and HSR enabled, `classic-refit` ran at **31.512 ms GPU, 31.00 FPS**. The experimental hybrid ran at **33.296 ms GPU, 29.21 FPS** with identical terminal RGB. It used **1.138 MiB** of TLAS and MDLAS result capacity versus **2.107 MiB** for classic. On this scene, the memory savings came with a frame-time cost. [Full-pipeline measurements and reproduction](docs/cauldron/phase-one-validation.md)
 
-Targeted dense near-field RT-MLAS traversal work is paused pending better profiling support or new technical information. The experimental Vulkan layout and historical findings remain available. Measurements cover one primary platform and specific scenes and trajectories. [Technical report for AMD](docs/cauldron/amd-rt-mlas-phase-one.md)
+## Tetrahedral cages and final scale tests
+
+The standalone Playground prototype partitions rest-pose geometry into static mini-BLASes and animates their affine instance transforms. On the experimental driver, 1,000 near-field plants with independent poses ran at **5.72 ms GPU** with flat cage instancing and **8.82 ms** with one MDLAS per pose. With ten repeated poses, the MDLAS cage layout reduced AS result allocation from **10.75 to 1.90 MiB**.
+
+The final standard-driver campaign measured KHR layouts up to **25,000 plants** at native 1080p, 1440p and 4K. In both 120-frame 1080p orders, flat cages used **3.39–3.41 ms GPU** against **9.27–9.45 ms** for uncut GPU skinning. The cage path had higher CPU wall time. These figures come from off-screen passes. The host driver no longer exposed RT-MLAS during this campaign, so the scale and resolution results cover KHR only.
+
+The existing classic renderer remains the default. The tetrahedral prototype is optional, and the final MDLAS refit, spatial workload and dual-pipeline probes are isolated on the research branch. The RT-MLAS investigation is paused. [Final technical report for AMD](docs/cauldron/amd-rt-mlas-final.md) · [Phase-two study](docs/cauldron/phase-two-tetrahedral-mlas.md)
 
 ## Integration and reproduction
 
 - [Pinned dependencies, clean setup and build](docs/DEPENDENCIES.md)
 - [Build, component boundaries and benchmark commands](docs/cauldron/phase-one-validation.md)
-- [Historical benchmarks](docs/BENCHMARKS.md)
+- [Final and historical benchmarks](docs/BENCHMARKS.md)
 - [Development status](docs/ROADMAP.md)
 - [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
 
