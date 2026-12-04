@@ -1,0 +1,68 @@
+{
+  "synthetic": {
+    "rays": 4100,
+    "hits": 927,
+    "nearest_hit_mismatches": 0,
+    "opaque_shadow_mismatches": 0,
+    "first_queue": 1219,
+    "second_queue_without_known_hit": 1101,
+    "second_queue_with_known_hit": 1083,
+    "opaque_shadow_second_queue": 501,
+    "first_indirect_groups": [
+      20,
+      1,
+      1
+    ],
+    "second_indirect_groups": [
+      17,
+      1,
+      1
+    ]
+  },
+  "archived_near_aabb_replay": {
+    "dimensions": [
+      3840,
+      2160
+    ],
+    "total_rays": 8294400,
+    "khr_candidate_rays": 7976623,
+    "amdx_candidate_rays": 8294400,
+    "both_candidates": 7976623,
+    "khr_indirect_groups": [
+      62318,
+      2,
+      1
+    ],
+    "amdx_indirect_groups": [
+      64800,
+      2,
+      1
+    ],
+    "logical_queue_id_read_write_bytes": 130168184,
+    "origin_inside_amdx_envelope": true,
+    "khr_bounds": [
+      [
+        -336.37,
+        -26.37,
+        -336.37
+      ],
+      [
+        21.449365,
+        26.37,
+        336.37
+      ]
+    ],
+    "amdx_bounds": [
+      [
+        -21.449365,
+        -26.37,
+        -336.37
+      ],
+      [
+        336.37,
+        26.37,
+        336.37
+      ]
+    ]
+  }
+}

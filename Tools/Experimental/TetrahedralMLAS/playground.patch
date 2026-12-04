@@ -1,0 +1,288 @@
+diff --git a/src/app.cpp b/src/app.cpp
+index 227a2c0..5f8db82 100644
+--- a/src/app.cpp
++++ b/src/app.cpp
+@@ -189,7 +189,9 @@ int App::RunBenchmark()
+ {
+     using Clock = std::chrono::steady_clock;
+     std::vector<double> cpuSubmitMs;
++    std::vector<double> cpuPoseMs;
+     std::vector<double> frameMs;
++    std::vector<double> deformMs;
+     std::vector<double> blasMs;
+     std::vector<double> blasRebuildMs;
+     std::vector<double> blasRefitMs;
+@@ -204,11 +206,14 @@ int App::RunBenchmark()
+     {
+         const float time = m_options.time + static_cast<float>(submittedFrames) * m_options.benchmarkStep;
+         const auto start = Clock::now();
+-        const auto completed = RenderFrame(time);
++        m_scene->SetAnimationTime(time);
++        const auto afterPose = Clock::now();
++        const auto completed = m_backend->RenderFrame(BuildFrameInput());
+         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+         if (submittedFrames >= m_options.warmupFrames && cpuSubmitMs.size() < m_options.benchmarkFrames)
+         {
+             cpuSubmitMs.push_back(elapsed);
++            cpuPoseMs.push_back(std::chrono::duration<double, std::milli>(afterPose - start).count());
+         }
+         ++submittedFrames;
+         if (completed && completed->frameId >= m_options.warmupFrames)
+@@ -218,6 +223,7 @@ int App::RunBenchmark()
+                 Fatal("A benchmark frame is missing GPU timestamps.");
+             }
+             frameMs.push_back(completed->frameMs);
++            deformMs.push_back(completed->deformMs);
+             const auto& as = completed->accelerationStructures;
+             blasMs.push_back(as.blasMs);
+             if (as.buildRecorded && m_backend->Diagnostics().animatedBlasCount > 0)
+@@ -274,6 +280,7 @@ int App::RunBenchmark()
+                                      {"blas", memory(blases)},
+                                      {"total", memory(total)}};
+     nlohmann::json gpuTimings{{"frame", timingStats(frameMs)},
++                              {"deform", timingStats(deformMs)},
+                               {"blas_build_refit", timingStats(blasMs)},
+                               {"blas_periodic_rebuild", timingStats(blasRebuildMs)},
+                               {"blas_refit", timingStats(blasRefitMs)},
+@@ -306,6 +313,7 @@ int App::RunBenchmark()
+                                      {"height", m_height},
+                                      {"max_bounces", m_options.maxBounces},
+                                      {"cpu_submit_wall_ms", timingStats(cpuSubmitMs)},
++                                     {"cpu_pose_wall_ms", timingStats(cpuPoseMs)},
+                                      {"gpu_ms", std::move(gpuTimings)},
+                                      {"initial_as_build_gpu_ms", std::move(initialBuild)},
+                                      {"device_local_memory_after_drain_bytes", std::move(localMemory)},
+diff --git a/src/assets/gltf_asset.cpp b/src/assets/gltf_asset.cpp
+index 8d4079b..0310300 100644
+--- a/src/assets/gltf_asset.cpp
++++ b/src/assets/gltf_asset.cpp
+@@ -493,6 +493,17 @@ Node ParseNode(const json& node, GltfAsset& asset)
+ 
+         ret.extras.playbackParameters.speed = extras.value("animationSpeed", 1.0f);
+         ret.extras.playbackParameters.timeOffset = extras.value("animationOffset", 0.0f);
++        if (extras.contains("tetrahedralControls"))
++        {
++            const auto controls = ParseReferences(extras, "tetrahedralControls", asset.nodes);
++            if (controls.size() != 4 || !ret.pMesh || ret.pSkin || node.contains("translation") ||
++                node.contains("rotation") || node.contains("scale") || node.contains("matrix"))
++            {
++                Fatal("A tetrahedral partition requires four controls and a mesh with identity local TRS.");
++            }
++            ret.tetrahedron.emplace();
++            std::copy(controls.begin(), controls.end(), ret.tetrahedron->controls.begin());
++        }
+     }
+ 
+     return ret;
+@@ -903,6 +914,33 @@ void GltfAsset::DeriveNodeInfo()
+         }
+     }
+ 
++    for (const auto& node : nodes)
++    {
++        if (!node->tetrahedron)
++        {
++            continue;
++        }
++        auto& tetrahedron = *node->tetrahedron;
++        for (const auto* control : tetrahedron.controls)
++        {
++            if (!control || control == node.get() || control->tetrahedron ||
++                control->info.pParent != node->info.pParent)
++            {
++                Gltf::Fatal("The four tetrahedral controls must be sibling translation nodes.");
++            }
++            node->info.rigidAnimationTarget |= control->info.rigidAnimationTarget;
++        }
++        const auto& c = tetrahedron.controls;
++        const float3 p = c[0]->translation;
++        const float4x4 rest(float4(c[1]->translation - p, 0), float4(c[2]->translation - p, 0),
++                            float4(c[3]->translation - p, 0), float4(p, 1));
++        if (!std::isfinite(glm::determinant(rest)) || std::abs(glm::determinant(rest)) < 1e-8f)
++        {
++            Gltf::Fatal("A rest-pose tetrahedron is degenerate.");
++        }
++        tetrahedron.toRestBasis = glm::inverse(rest);
++    }
++
+     // Iterate through all nodes to fill in Node::info
+     std::vector<Gltf::Node*> nodesToVisit;
+     for (const auto& pNode : nodes)
+diff --git a/src/assets/gltf_asset.h b/src/assets/gltf_asset.h
+index 9f30d27..052d304 100644
+--- a/src/assets/gltf_asset.h
++++ b/src/assets/gltf_asset.h
+@@ -23,6 +23,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <cstdio>
+ #include <memory>
+@@ -303,6 +304,12 @@ struct NodeInfo
+     PlaybackParameters localPlaybackParameters{};
+ };
+ 
++struct TetrahedralPartition
++{
++    std::array<Node*, 4> controls{};
++    float4x4 toRestBasis{1.0f};
++};
++
+ struct Node
+ {
+     // camera not supported
+@@ -317,6 +324,7 @@ struct Node
+     std::string name;
+     ExternalAsset* pExternalAsset = nullptr;
+     NodeExtras extras{};
++    std::optional<TetrahedralPartition> tetrahedron;
+ 
+     // Derived values for each node
+     NodeInfo info{};
+diff --git a/src/assets/gltf_state.cpp b/src/assets/gltf_state.cpp
+index d6954c8..8d1b88c 100644
+--- a/src/assets/gltf_state.cpp
++++ b/src/assets/gltf_state.cpp
+@@ -310,7 +310,26 @@ void GltfState::UpdateWorldTransforms()
+         stack.pop_back();
+         const size_t index = NodeIndex(source);
+         Gltf::NodePose& pose = m_nodes[index];
+-        const float4x4 local = ComposeTrs(pose.translation, pose.rotation, pose.scale);
++        float4x4 local;
++        if (source->tetrahedron)
++        {
++            const auto& tetrahedron = *source->tetrahedron;
++            const auto& c = tetrahedron.controls;
++            const float3 p = Node(c[0]).translation;
++            const float4x4 deformed(float4(Node(c[1]).translation - p, 0),
++                                    float4(Node(c[2]).translation - p, 0),
++                                    float4(Node(c[3]).translation - p, 0), float4(p, 1));
++            const float determinant = glm::determinant(deformed * tetrahedron.toRestBasis);
++            if (!std::isfinite(determinant) || determinant <= 1e-5f)
++            {
++                Gltf::Fatal("A tetrahedral partition is inverted or degenerate.");
++            }
++            local = deformed * tetrahedron.toRestBasis;
++        }
++        else
++        {
++            local = ComposeTrs(pose.translation, pose.rotation, pose.scale);
++        }
+         const Gltf::Node* parent = source->info.pParent;
+         pose.world = parent ? m_nodes[NodeIndex(parent)].world * local : local;
+         visited[index] = true;
+diff --git a/src/backends/vulkan/backend.cpp b/src/backends/vulkan/backend.cpp
+index 0af8030..5154131 100644
+--- a/src/backends/vulkan/backend.cpp
++++ b/src/backends/vulkan/backend.cpp
+@@ -138,7 +138,7 @@ VulkanBackend::VulkanBackend(const BackendOptions& options, Window* window) : m_
+     {
+         VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+         info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+-        info.queryCount = Gpu::kFrameCount * (upscaling ? 3u : 2u);
++        info.queryCount = Gpu::kFrameCount * (upscaling ? 4u : 3u);
+         VK_CHECK(vkCreateQueryPool(m_gpu.Device(), &info, nullptr, &m_frameQueries));
+     }
+     if (window)
+@@ -347,14 +347,14 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+         return std::nullopt;
+     }
+     const bool upscaling = !m_options.fsrLoader.empty();
+-    const uint32_t queryCount = upscaling ? 3u : 2u;
++    const uint32_t queryCount = upscaling ? 4u : 3u;
+     const uint32_t queryBase = ring * queryCount;
+     const uint32_t endQuery = queryCount - 1;
+     if (m_frameQueries != VK_NULL_HANDLE)
+     {
+         if (m_frameNumber >= Gpu::kFrameCount)
+         {
+-            uint64_t timestamps[3]{};
++            uint64_t timestamps[4]{};
+             if (vkGetQueryPoolResults(m_gpu.Device(), m_frameQueries, queryBase, queryCount, sizeof(timestamps), timestamps,
+                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+             {
+@@ -362,9 +362,13 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+                 completed->frameId = m_frameNumber - Gpu::kFrameCount;
+                 const double msPerTick = m_gpu.TimestampPeriodNs() * 1e-6;
+                 completed->frameMs = (timestamps[endQuery] - timestamps[0]) * msPerTick;
++                if (m_diagnostics.deformedPrimitiveCount > 0)
++                {
++                    completed->deformMs = (timestamps[1] - timestamps[0]) * msPerTick;
++                }
+                 if (upscaling)
+                 {
+-                    completed->fsrMs = (timestamps[endQuery] - timestamps[1]) * msPerTick;
++                    completed->fsrMs = (timestamps[endQuery] - timestamps[2]) * msPerTick;
+                 }
+             }
+         }
+@@ -378,6 +382,10 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+         const auto& group = m_scene->PlaybackGroups()[index];
+         m_deformers[index].Update(m_gpu, commandBuffer, m_scene->Asset(group.assetId), group.State());
+     }
++    if (m_frameQueries != VK_NULL_HANDLE)
++    {
++        vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++    }
+     m_accelStruct.Update(m_gpu, commandBuffer, *m_scene, !m_diagnostics.canReuseStaticAs || debugChanged);
+ 
+     FrameConstants constants{};
+@@ -405,7 +413,7 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+                            color.view, color.width, color.height, m_upscaler->Depth().view);
+         if (m_frameQueries != VK_NULL_HANDLE)
+         {
+-            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 2);
+         }
+         m_upscaler->Dispatch(commandBuffer, constants, m_output);
+     }
+diff --git a/src/backends/vulkan/core/gpu.cpp b/src/backends/vulkan/core/gpu.cpp
+index 3f2f9be..00c5abc 100644
+--- a/src/backends/vulkan/core/gpu.cpp
++++ b/src/backends/vulkan/core/gpu.cpp
+@@ -42,7 +42,8 @@ constexpr BindlessBindingDesc kBindlessBindings[] = {
+     {Bindless::ByteBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384},
+     {Bindless::MaterialTable, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+     {Bindless::Texture, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
+-    {Bindless::JointMatrices, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
++    // Two frame slots for each of the 1,000 independent skinning poses.
++    {Bindless::JointMatrices, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+     {Bindless::DeformedPositions, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+     {Bindless::DeformedAttributes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+     {Bindless::Sampler, VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+diff --git a/src/render/accel_struct_runtime.h b/src/render/accel_struct_runtime.h
+index cfb011c..94afde6 100644
+--- a/src/render/accel_struct_runtime.h
++++ b/src/render/accel_struct_runtime.h
+@@ -331,8 +331,15 @@ std::vector<GeometryInfo> BuildGeometryTable(std::vector<Blas>& blases, Primitiv
+                 const DeformedGeometrySrvs deformed = deformedFor(geometry);
+                 const uint32_t floatType = static_cast<uint32_t>(Gltf::AccessorComponentType::Float);
+                 info.positions = {deformed.positionSrv, 0, sizeof(float3), floatType};
+-                info.normals = {deformed.attributeSrv, 0, sizeof(VertexAttributes), floatType};
+-                info.uvs = {deformed.attributeSrv, sizeof(float3), sizeof(VertexAttributes), floatType};
++                // Preserve absent attributes, especially the geometric-normal fallback.
++                if (info.normals.bufferIndex != kInvalidBindlessIndex)
++                {
++                    info.normals = {deformed.attributeSrv, 0, sizeof(VertexAttributes), floatType};
++                }
++                if (info.uvs.bufferIndex != kInvalidBindlessIndex)
++                {
++                    info.uvs = {deformed.attributeSrv, sizeof(float3), sizeof(VertexAttributes), floatType};
++                }
+             }
+             info.indices = ToAccessorInfo(primitive.indices);
+             info.joints = ToAccessorInfo(primitive.joints);
+diff --git a/src/render/backend.h b/src/render/backend.h
+index 2b20dfd..8e7ba93 100644
+--- a/src/render/backend.h
++++ b/src/render/backend.h
+@@ -133,6 +133,7 @@ struct CompletedFrameTimings
+ {
+     uint64_t frameId = 0;
+     double frameMs = 0.0;
++    double deformMs = 0.0;
+     AccelerationStructurePassTimes accelerationStructures;
+     double traceMs = 0.0;
+     std::optional<double> fsrMs;

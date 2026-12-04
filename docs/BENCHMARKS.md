@@ -1,6 +1,23 @@
 # Experimental benchmarks
 
-Author-reported results; raw logs and independent reproduction pending. RX 9070, Ryzen 9 7900X, Windows 11.
+Measurements are author-reported. RX 9070, Ryzen 9 7900X, Windows 11. The tables separate runs by driver, scene and presentation mode.
+
+## Final vegetation campaign
+
+The final driver exposed conventional Vulkan KHR acceleration structures. This campaign measured three classical controls with the same procedural foliage workload, including uncut skinning. The MDLAS plans were checked on CPU. The earlier experimental-driver phase-two runs provide the matched four-way GPU comparison.
+
+| 25,000 plants, 128 phase offsets per LOD maximum | GPU 1080p, forward / reverse | GPU 4K, forward / reverse |
+|---|---:|---:|
+| Uncut GPU skinning and refits | 9.267 / 9.446 ms | 10.709 / 10.853 ms |
+| Flat tetrahedral cages and TLAS refit policy | 3.405 / 3.393 ms | 5.512 / 3.574 ms |
+
+These are 120-frame off-screen GPU medians. CPU wall time for flat cages was higher in both orders. The 4K cage data show enough dispersion that a uniformly faster TLAS update policy was not established.
+
+- [Final technical report](cauldron/amd-rt-mlas-final.md)
+- [56 final KHR timing summaries](benchmarks/final/khr-scale-summary.csv) and [per-frame series](benchmarks/final/khr-scale-frames.jsonl)
+- [4K image checks](benchmarks/final/khr-scale-quality.csv) and [uncut surface error](benchmarks/final/uncut-geometry-gate.json)
+- [MDLAS CPU plans](benchmarks/final/mdlas-cpu-plans.csv) and [dual-pipeline CPU gate](benchmarks/final/dual-queue-cpu.json)
+- Phase-two experimental-driver four-way measurements at [100 plants](benchmarks/final/phase-two-timings-100.csv) and [1,000 plants](benchmarks/final/phase-two-timings-1000.csv)
 
 ## RT-MLAS: 10,000 pendulums
 | Method | AS memory (MiB) | GPU (ms) | Build/refit (ms) |

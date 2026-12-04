@@ -35,6 +35,8 @@ The materializer validates pins before applying patches. An existing matching so
 
 Install Visual Studio Build Tools with C++, x64 MSBuild, MSVC 14.50.35717 and the Windows SDK. Configure vcpkg MSBuild integration from the pinned manifest baseline. Set `$generatedHeaders` to a directory with `directx-dxc/dxcapi.h` and compatible companion headers, such as the DXC package's `inc` directory staged as the `directx-dxc` subdirectory. Build from the materialized SDK tree. Legacy bridge build, scene generation and paired benchmark steps are in the [phase-one procedure](cauldron/phase-one-validation.md#reproduce-the-full-pipeline-ab).
 
+The upstream sample project links the Vulkan import library at `Kits/Cauldron2/vk/vcpkg_installed/x64-windows/x64-windows/lib/vulkan-1.lib` within the materialized SDK tree. When reusing an existing toolchain without a vcpkg restore, stage the full x64 import library from the Vulkan SDK at that path. Set `VcpkgEnabled=false` and `VcpkgManifestInstall=false` in the build shell and still pass explicit header paths. A limited import library that only exports `vkGetInstanceProcAddr` suffices for Volk-based clients and cannot link this Cauldron sample.
+
 ```powershell
 $vk = Join-Path $external 'fidelityfx/Samples/Upscalers/FidelityFX_FSR/vk'
 $bin = Join-Path $vk 'x64/Validation'

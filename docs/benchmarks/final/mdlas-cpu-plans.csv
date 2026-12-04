@@ -1,0 +1,9 @@
+plants,representation,blas,mdlas,tlas_direct_instances,tlas_mdlas_instances
+1000,cage,72,16,0,16
+1000,skin,290,16,0,16
+10000,cage,72,169,0,169
+10000,skin,384,169,0,169
+25000,cage,72,400,0,400
+25000,skin,357,400,0,400
+5000,cage,72,81,0,81
+5000,skin,384,81,0,81
