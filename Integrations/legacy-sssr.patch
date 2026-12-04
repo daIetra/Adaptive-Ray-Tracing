@@ -1,0 +1,27 @@
+--- a/Kits/Cauldron2/rendermodules/lighting/shaders/ffx_sssr_intersect.h
++++ b/Kits/Cauldron2/rendermodules/lighting/shaders/ffx_sssr_intersect.h
+@@ -1,7 +1,7 @@
+ // This file is part of the FidelityFX SDK.
+ //
+ // Copyright (C) 2024 Advanced Micro Devices, Inc.
+-// 
++//
+ // Permission is hereby granted, free of charge, to any person obtaining a copy
+ // of this software and associated documentation files(the "Software"), to deal
+ // in the Software without restriction, including without limitation the rights
+@@ -149,9 +149,12 @@
+         exit_due_to_low_occupancy   = !is_mirror && WaveActiveCountBits(true) <= min_traversal_occupancy;
+         bool skipped_tile =
+             FFX_SSSR_AdvanceRay(origin, direction, inv_direction, current_mip_position, current_mip_resolution_inv, floor_offset, uv_offset, surface_z, position, current_t);
+-        current_mip += skipped_tile ? 1 : -1;
+-        current_mip_resolution *= skipped_tile ? 0.5 : 2;
+-        current_mip_resolution_inv *= skipped_tile ? 2 : 0.5;
++        const int next_mip = min(current_mip + (skipped_tile ? 1 : -1), FFX_SSSR_DEPTH_HIERARCHY_MAX_MIP);
++        if (next_mip != current_mip) {
++            current_mip_resolution *= skipped_tile ? 0.5 : 2;
++            current_mip_resolution_inv *= skipped_tile ? 2 : 0.5;
++            current_mip = next_mip;
++        }
+         ++_num_iters;
+     }
+ 

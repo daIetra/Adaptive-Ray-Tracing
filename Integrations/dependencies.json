@@ -1,0 +1,54 @@
+{
+  "fidelityfx": {
+    "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git",
+    "ref": "refs/tags/v2.4.0",
+    "commit": "7539ae8b6568ad29ed78a753404351daf3b5cca7",
+    "imports": {
+      "Kits/Cauldron2/framework/render/vk/vk_amdx_multi_level_acceleration_structure.h": {
+        "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/AccelerationStructurePlayground/d652b37078bdeb375a6ac5a1884c9447b457c8f1/include/vulkan/vk_amdx_multi_level_acceleration_structure.h",
+        "sha256": "a12a6d0934d54754444d013639cba594dd91597a51c39823156d35f312e3291e"
+      },
+      "Kits/Cauldron2/rendermodules/lighting/shaders/ffx_sssr_intersect.h": {
+        "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/samples/hybridreflections/shaders/ffx_sssr_intersect.h",
+        "sha256": "c3048f014063b2a3e2575219c5e1054bd98859496040f1aae75c04c9c5a949e5"
+      },
+      "Kits/Cauldron2/rendermodules/lighting/shaders/sample_ggx_vndf.h": {
+        "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/samples/hybridreflections/shaders/sample_ggx_vndf.h",
+        "sha256": "22209a9e71c6a2e7529834e24dc5421ea69c2af1de0421f4f40c305be2130f40"
+      }
+    }
+  },
+  "legacy": {
+    "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git",
+    "ref": "refs/tags/v1.1.4",
+    "commit": "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55"
+  },
+  "playground": {
+    "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/AccelerationStructurePlayground.git",
+    "ref": "d652b37078bdeb375a6ac5a1884c9447b457c8f1",
+    "commit": "d652b37078bdeb375a6ac5a1884c9447b457c8f1",
+    "submodules": {
+      "external/imgui": "8ba9eb061f64f5363833c590f16f2308f02f2f66"
+    }
+  },
+  "vulkan-headers": {
+    "repository": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+    "ref": "refs/tags/v1.4.363",
+    "commit": "6802bb4733b63ed5efd3adb308a6c885ef180ea1"
+  },
+  "volk": {
+    "repository": "https://github.com/zeux/volk.git",
+    "ref": "refs/tags/vulkan-sdk-1.4.363.0",
+    "commit": "54fc0d7a72887cbfc5b030d26897b2b40ac53fb8"
+  },
+  "vma": {
+    "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git",
+    "ref": "refs/tags/v3.3.0",
+    "commit": "1d8f600fd424278486eade7ed3e877c99f0846b1"
+  },
+  "glm": {
+    "repository": "https://github.com/g-truc/glm.git",
+    "ref": "refs/tags/1.0.2",
+    "commit": "a532f5b1cf27d6a3c099437e6959cf7e398a0a67"
+  }
+}

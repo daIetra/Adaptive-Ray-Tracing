@@ -14,9 +14,10 @@ Targeted dense near-field RT-MLAS traversal work is paused pending better profil
 
 ## Integration and reproduction
 
+- [Pinned dependencies, clean setup and build](docs/DEPENDENCIES.md)
 - [Build, component boundaries and benchmark commands](docs/cauldron/phase-one-validation.md)
 - [Historical benchmarks](docs/BENCHMARKS.md)
 - [Development status](docs/ROADMAP.md)
-- [Known issues](https://github.com/daletra-devs/Adaptive-Ray-Tracing/issues)
+- [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
 
 The project retains applicable [AMD licensing](docs/license.md), [third-party notices](3rdpartynotice.md) and source headers. Obtain the experimental driver, legacy FidelityFX SDK, build dependencies and scene assets from their original distributions. This is independent research using AMD technology.

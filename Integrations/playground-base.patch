@@ -1,0 +1,2535 @@
+diff --git a/BENCHMARK_RX9070.md b/BENCHMARK_RX9070.md
+new file mode 100644
+index 0000000..13bb2fd
+--- /dev/null
++++ b/BENCHMARK_RX9070.md
+@@ -0,0 +1,100 @@
++# Banc Vulkan RT sur Radeon RX 9070
++
++Ce fork d’Acceleration Structure Playground conserve la scène AMD des 10 000 pendules de Newton. Le mode classique `meshes` est la référence. Le deuxième mode BLAS groupe les pièces d’un même asset, et le mode MDLAS est essayé uniquement quand le périphérique expose la fonctionnalité. Les mesures de référence tournent sans présentation, FSR ni Frame Generation. Une option distincte mesure FSR Upscaling 4.1.2 dans le même rendu Vulkan.
++
++## Construire
++
++Dans un PowerShell développeur x64 avec CMake, MSVC et le SDK Vulkan, initialiser les sous-modules et utiliser les composants GLM, Volk, VMA et DXC SPIR-V. Le dépôt fournit l’en-tête provisoire AMDX utilisé par l’exemple AMD. Le SDK Vulkan et le pilote sont deux composants distincts.
++
++```powershell
++git submodule update --init --recursive
++cmake -S . -B build -A x64
++cmake --build build --config RelWithDebInfo --parallel
++```
++
++L’environnement mesuré utilisait les headers Vulkan et Volk `vulkan-sdk-1.4.363.0`, GLM `1.0.2`, VMA `v3.3.0`, DXC Microsoft `v1.9.2609`, MSVC 19.52 et le loader Windows déjà installé 1.4.357. Le binaire de DXC livré avec le Windows SDK local signalait l’absence de générateur SPIR-V. [SDK LunarG](https://vulkan.lunarg.com/sdk/home/) · [DXC Microsoft](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)
++
++## Rejouer les mesures
++
++```powershell
++$env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
++$app = '.\build\RelWithDebInfo\AccelerationStructurePlayground.exe'
++$amd = '.\objects\10k_newtons_cradles.gltf'
++& $app $amd --benchmark 250 --warmup 40 --blas-level meshes
++& $app $amd --benchmark 250 --warmup 40 --blas-level from-leaves:0
++& $app $amd --benchmark 250 --warmup 40 --mdlas-level from-leaves:0
++
++python -m pip install Pillow
++python .\scripts\prepare_workloads.py .\workloads
++python .\scripts\benchmark_matrix.py --executable $app --output .\runs `
++    --scene "amd10k=$amd" --scene 'characters=workloads/characters.gltf' `
++    --scene 'dense=workloads/dense-mixed.gltf'
++python .\scripts\benchmark_matrix.py --executable $app --output .\runs-reuse --test-static-reuse `
++    --scene 'static=workloads/cradles-static.gltf' --scene "animated=$amd"
++```
++
++Les autres scènes générées sont `cradles-phases100`, `cars`, `props`, `hybrid-control`, `foliage-static`, `foliage-wind-proxy`, `buildings`, `street-furniture` et `terrain-roads`. Le vent est représenté par une rotation rigide du tronc entier. Les scènes ne modélisent ni feuilles transparentes, ni pneus et suspensions articulés, ni un véritable quartier avec LOD et streaming. L’option `--camera` permet de fixer un trajet d’essai en lançant le banc sur différents points de vue.
++
++Le mode matrice alterne l’ordre des modes sur trois processus par scène et mode, avec 60 trames de chauffe, 400 trames mesurées et un pas d’animation de 1/60 s. Il archive les séries brutes, les captures à 0, 0,75 et 1,5 s, les écarts 8 bits et la médiane GPU. Ses seuils de décision sont des seuils de laboratoire configurés dans `classify`. Il conserve le mode BLAS par composant en cas de résultat ambigu ou d’extension absente. Les mesures CPU sont des durées murales de soumission qui incluent l’attente de file. Le débit sans fenêtre est l’inverse de la moyenne de ces durées, et les lows l’inverse de la moyenne des observations les plus lentes. À 1 200 trames, le 0,1 % low repose sur deux observations. Ce mode ne mesure pas la présentation à l’écran.
++
++Les durées GPU séparent la construction BLAS/MDLAS/TLAS initiale, le refit BLAS, la reconstruction périodique BLAS, le rebuild MDLAS/TLAS et le dispatch RT. Le dispatch inclut le travail shader des rayons primaires, des ombres et des réflexions. Il s’agit d’un coût de passage, sans compteur isolé du parcours matériel. La mémoire AS indique les octets de résultat et la somme des tailles scratch. Le budget et l’usage de mémoire locale Vulkan sont des estimations du pilote après vidage de la file, distinctes d’un pic de VRAM système.
++
++## Plan hybride
++
++`--mdlas-asset` accepte des chemins glTF répétés. Les assets sélectionnés peuvent être regroupés en MDLAS à la profondeur choisie. Le même TLAS continue à référencer les BLAS des autres assets. Avant d’activer une sélection, comparer l’image et le coût de la scène complète avec le meilleur contrôle BLAS sur le même GPU, le même pilote et les mêmes rayons. Les décisions portent sur un asset ou un groupe, avec son nombre de composants, le nombre de poses effectivement distinctes, son volume de rayons et le recouvrement de ses bornes.
++
++```powershell
++$mixed = '.\workloads\hybrid-control.gltf'
++$selected = '.\objects\newtons_cradle.gltf'
++& $app $mixed --plan-only --mdlas-level from-leaves:0 --mdlas-asset $selected
++python .\scripts\benchmark_matrix.py --executable $app --output .\runs-hybrid `
++    --scene "hybrid=$mixed" --hybrid-asset $selected
++```
++
++La matrice mesure les deux dispositions BLAS, le MDLAS sur tous les assets éligibles
++et le plan hybride sélectif dans la même scène. Elle alterne leur ordre et compare
++les captures à la référence BLAS par composant. Le modèle sélectionné doit figurer
++dans la scène sous le même chemin que celui donné à `--hybrid-asset`.
++
++La décision exige une cohérence sur trois répétitions, une marge GPU d’au moins
++3 % et supérieure à la demi-amplitude relative observée si les répétitions sont
++plus dispersées. L’ensemble des dispositions est comparé aux captures BLAS. Un
++gain mémoire peut être retenu à coût GPU proche. Le script
++`scripts/benchmark_sweep.py` reproduit le balayage de densité, poses,
++vitesse d’animation, distance de caméra et proportion d’instances statiques.
++La matrice exporte les options du plan retenu dans `recommended_flags` et
++`--render-recommended` rejoue ce plan. `scripts/reassess_benchmarks.py` réapplique
++la politique aux résultats sauvegardés.
++
++Sans support GPU, `--plan-only` reste disponible et vérifie la couverture des primitives. `--reuse-static-as` réutilise les structures inchangées, y compris les MDLAS, si la scène ne déforme aucun sommet et qu’aucune animation ne peut avancer. Une modification de sélection de débogage force la mise à jour des structures. `--test-native-mdlas-reuse` compare le MDLAS statique au même plan reconstruit par trame. Le test doit aussi inclure une scène animée où la réutilisation reste inéligible.
++
++## Vérifier FSR 4.1.2
++
++Récupérer le tag officiel `v2.4.0` du SDK FSR. Construire la sonde optionnelle à partir de ses headers et passer le chemin absolu du loader Vulkan signé. Conserver la DLL upscaler officielle à côté du loader. La sonde sélectionne précisément la RX 9070 et vérifie le fournisseur après création du contexte.
++
++```powershell
++git clone --depth 1 --branch v2.4.0 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
++$fsr = (Resolve-Path .\FidelityFX-SDK).Path
++cmake -S . -B build "-DASP_FSR_SDK_ROOT=$fsr"
++cmake --build build --config RelWithDebInfo --target asp_fsr_probe
++& .\build\RelWithDebInfo\asp_fsr_probe.exe "$fsr/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll"
++```
++
++Le Playground compilé avec `ASP_FSR_SDK_ROOT` accepte aussi le loader signé.
++Le ray tracing produit la couleur et la profondeur primaire. La caméra et la
++pose restent fixes, les vecteurs de mouvement sont donc nuls, et FSR reçoit
++le jitter du fournisseur. Le rendu Quality cible un rapport de 1,5 par dimension.
++Le JSON mesure le temps du passage FSR à part. Ce contrôle ne couvre pas
++la qualité temporelle d’une scène ou d’une caméra en mouvement.
++
++```powershell
++$loader = "$fsr/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll"
++& $app $amd --benchmark 400 --warmup 60 --benchmark-step 0 --width 1920 --height 1080 `
++    --mdlas-level from-leaves:0 --fsr-loader $loader
++```
++
++La sonde crée un contexte 1280×720 vers 1920×1080. Pour dispatch dans un moteur, fournir l’image HDR avant tonemapping, la profondeur, les vecteurs de mouvement, le jitter et l’exposition, puis gérer les réinitialisations d’historique. Pour isoler l’effet de la résolution sur le parcours, mesurer le RT et l’upscaling séparément, avec une série native et une série FSR Quality par disposition. [FSR SDK 2.4](https://gpuopen.com/amd-fsr-sdk/) · [Exemple Vulkan](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Samples/Upscalers/FidelityFX_FSR/vk)
++
++## Assets et licences
++
++Les pendules et les scripts AMD restent sous licence MIT. Les modèles Khronos proviennent de `e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea` et conservent leur licence par modèle. Cesium Man est un modèle Cesium sous CC BY 4.0. Les modèles Kenney sont CC0, téléchargés depuis le miroir GLB épinglé, à l’exception de l’animation de vent générée localement à partir de l’arbre existant. [Playground AMD](https://github.com/GPUOpen-LibrariesAndSDKs/AccelerationStructurePlayground) · [Assets Khronos](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea/Models) · [Kenney Nature Kit](https://kenney.nl/assets/nature-kit) · [Kenney City Kit Suburban](https://kenney.nl/assets/city-kit-suburban) · [Kenney City Kit Roads](https://kenney-assets.itch.io/city-kit-roads)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c2c5294..0cf2094 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+ option(ASP_BUILD_VULKAN "Build the playground Vulkan backend and executable" ON)
++set(ASP_FSR_SDK_ROOT "" CACHE PATH "Optional FSR SDK source root for Vulkan upscaling")
+ 
+ # The playground's CPU math is GLM, so every configuration needs it, including the CPU-only one.
+ include(cmake/Glm.cmake)
+@@ -36,6 +37,12 @@ if (ASP_BUILD_VULKAN)
+     target_compile_definitions(volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+     target_link_libraries(volk PUBLIC Vulkan::Vulkan)
+ 
++    if (ASP_FSR_SDK_ROOT)
++        add_executable(asp_fsr_probe scripts/fsr_probe.cpp)
++        target_include_directories(asp_fsr_probe SYSTEM PRIVATE "${ASP_FSR_SDK_ROOT}/Kits/FidelityFX")
++        target_link_libraries(asp_fsr_probe PRIVATE volk)
++    endif()
++
+     add_library(imgui_vulkan STATIC external/imgui/backends/imgui_impl_vulkan.cpp)
+     target_include_directories(imgui_vulkan PRIVATE "${VOLK_INCLUDE_DIR}" "${Vulkan_INCLUDE_DIRS}")
+     target_compile_definitions(imgui_vulkan PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR
+@@ -97,12 +104,20 @@ if (ASP_BUILD_VULKAN)
+     find_program(ASP_DXC_EXECUTABLE dxc HINTS "${VULKAN_SDK_ROOT}/Bin" REQUIRED)
+     set(ASP_SPIRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+     file(MAKE_DIRECTORY "${ASP_SPIRV_DIR}")
+-    foreach(SHADER raytracing deform)
+-        if (SHADER STREQUAL "raytracing")
++    set(ASP_SHADER_NAMES raytracing deform)
++    if (ASP_FSR_SDK_ROOT)
++        list(APPEND ASP_SHADER_NAMES raytracing_fsr)
++    endif()
++    foreach(SHADER ${ASP_SHADER_NAMES})
++        set(SHADER_DEFINES)
++        if (SHADER MATCHES "^raytracing")
+             set(SHADER_SOURCE raytracing_vulkan)
+             set(SHADER_TARGET lib_6_6)
+             set(SHADER_ENTRY_ARGS)
+             set(SHADER_EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/raytracing_common.hlsli")
++            if (SHADER STREQUAL "raytracing_fsr")
++                set(SHADER_DEFINES -D ASP_FSR_INPUTS=1)
++            endif()
+         else()
+             set(SHADER_SOURCE ${SHADER})
+             set(SHADER_TARGET cs_6_6)
+@@ -111,7 +126,7 @@ if (ASP_BUILD_VULKAN)
+         endif()
+         add_custom_command(OUTPUT "${ASP_SPIRV_DIR}/${SHADER}.spv"
+             COMMAND "${ASP_DXC_EXECUTABLE}" -spirv "-fspv-target-env=vulkan1.3" -fvk-use-scalar-layout
+-                -HV 2021 -O3 -T ${SHADER_TARGET} ${SHADER_ENTRY_ARGS}
++                -HV 2021 -O3 -T ${SHADER_TARGET} ${SHADER_ENTRY_ARGS} ${SHADER_DEFINES}
+                 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_SOURCE}.hlsl"
+                 -Fo "${ASP_SPIRV_DIR}/${SHADER}.spv"
+             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_SOURCE}.hlsl"
+@@ -133,11 +148,16 @@ if (ASP_BUILD_VULKAN)
+         src/backends/vulkan/render/asset_gpu.cpp
+     )
+     add_dependencies(asp_vulkan asp_vulkan_shaders)
+-    target_include_directories(asp_vulkan PRIVATE "${VMA_INCLUDE_DIR}"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/vulkan")
++    target_include_directories(asp_vulkan SYSTEM PRIVATE "${VMA_INCLUDE_DIR}")
++    target_include_directories(asp_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/vulkan")
+     target_compile_definitions(asp_vulkan PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR UNICODE _UNICODE
+         ASP_SPIRV_DIR=L"${ASP_SPIRV_DIR}")
+     target_link_libraries(asp_vulkan PRIVATE asp_core asp_platform_win32 imgui_vulkan volk Vulkan::Vulkan)
++    if (ASP_FSR_SDK_ROOT)
++        target_sources(asp_vulkan PRIVATE src/backends/vulkan/render/fsr_upscaler.cpp)
++        target_include_directories(asp_vulkan SYSTEM PRIVATE "${ASP_FSR_SDK_ROOT}/Kits/FidelityFX")
++        target_compile_definitions(asp_vulkan PRIVATE ASP_FSR_VULKAN)
++    endif()
+     asp_set_warnings(asp_vulkan)
+ 
+     add_executable(AccelerationStructurePlayground
+diff --git a/scripts/benchmark_matrix.py b/scripts/benchmark_matrix.py
+new file mode 100644
+index 0000000..deb9426
+--- /dev/null
++++ b/scripts/benchmark_matrix.py
+@@ -0,0 +1,312 @@
++"""Benchmark Vulkan AS layouts and guard recommendations with render comparisons."""
++
++import argparse
++import csv
++import json
++import math
++import os
++from pathlib import Path
++import statistics
++import subprocess
++
++
++MODES = {
++    "component": ["--blas-level", "meshes"],
++    "grouped": ["--blas-level", "from-leaves:0"],
++    "mdlas": ["--blas-level", "meshes", "--mdlas-level", "from-leaves:0"],
++}
++
++
++def run(app, args, log):
++    env = os.environ.copy()
++    env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
++    with log.open("w", encoding="utf-8") as stderr:
++        result = subprocess.run([app, *args], text=True, encoding="utf-8",
++                                errors="replace", stdout=subprocess.PIPE, stderr=stderr,
++                                env=env, check=False, timeout=300)
++    if result.returncode:
++        raise RuntimeError(f"Exit {result.returncode} ({log})")
++    return result.stdout
++
++
++def summarize(trials):
++    def series(key):
++        return [sample for trial in trials for sample in trial["gpu_ms"].get(key, {}).get("all", [])]
++
++    def ms_median(key):
++        samples = series(key)
++        return statistics.median(samples) if samples else None
++
++    gpu = series("frame")
++    cpu = [sample for trial in trials for sample in trial["cpu_submit_wall_ms"]["all"]]
++    if any(not math.isfinite(sample) or sample <= 0 for sample in gpu + cpu):
++        raise ValueError("Invalid GPU frame or CPU submit time")
++
++    def slow_fps(samples, fraction, minimum):
++        if len(samples) < minimum:
++            return None
++        count = math.ceil(len(samples) * fraction)
++        return 1000 / statistics.mean(sorted(samples, reverse=True)[:count])
++
++    as_sizes = [trial["acceleration_structure_memory_bytes"]["total"] for trial in trials]
++    local = [trial["device_local_memory_after_drain_bytes"] for trial in trials]
++    initial = [trial["initial_as_build_gpu_ms"] for trial in trials]
++    return {
++        "n": len(gpu),
++        "headless_fps": 1000 / statistics.mean(cpu),
++        "headless_1pct_low": slow_fps(cpu, 0.01, 100),
++        "headless_0_1pct_low": slow_fps(cpu, 0.001, 1000),
++        "cpu_submit_ms": statistics.median(cpu),
++        "gpu_ms": statistics.median(gpu),
++        "gpu_trial_means_ms": [statistics.mean(trial["gpu_ms"]["frame"]["all"])
++                                for trial in trials],
++        "blas_pass_ms": ms_median("blas_build_refit"),
++        "blas_rebuild_ms": ms_median("blas_periodic_rebuild"),
++        "blas_refit_ms": ms_median("blas_refit"),
++        "mdlas_build_ms": ms_median("mdlas_build"),
++        "tlas_build_ms": ms_median("tlas_build"),
++        "mdlas_tlas_pass_ms": ms_median("mlas_tlas_build"),
++        "as_passes_ms": ms_median("total_as_passes"),
++        "trace_dispatch_ms": ms_median("ray_tracing"),
++        "fsr_upscaling_ms": ms_median("fsr_upscaling"),
++        "as_result_mib": statistics.median(size["result"] for size in as_sizes) / 2**20,
++        "as_scratch_sum_mib": statistics.median(size["scratch"] for size in as_sizes) / 2**20,
++        "device_local_usage_mib": (statistics.median(item["usage"] for item in local) / 2**20
++                                   if all(item is not None for item in local) else None),
++        "initial_blas_ms": (statistics.median(item["blas"] for item in initial)
++                            if all(item is not None for item in initial) else None),
++        "initial_mdlas_ms": (statistics.median(item["mdlas"] for item in initial)
++                             if all(item is not None for item in initial) else None),
++        "initial_tlas_ms": (statistics.median(item["tlas"] for item in initial)
++                            if all(item is not None for item in initial) else None),
++        "static_as_reuse_enabled": all(trial["static_as_reuse_enabled"] for trial in trials),
++        "structures": trials[0]["structure_counts"],
++    }
++
++
++def compare_images(reference, candidate):
++    from PIL import Image, ImageChops
++
++    with Image.open(reference) as left, Image.open(candidate) as right:
++        if left.size != right.size:
++            raise ValueError("Different capture sizes")
++        delta = ImageChops.difference(left.convert("RGB"), right.convert("RGB"))
++        red, green, blue = delta.split()
++        histogram = ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()
++        return {"fraction_pixels_difference_gt_2": sum(histogram[3:]) / (left.width * left.height),
++                "exact_match": delta.getbbox() is None}
++
++
++def classify(reference, candidate, captures):
++    """Compare paired trial means and require acceptable visual captures."""
++    pairs = list(zip(reference["gpu_trial_means_ms"], candidate["gpu_trial_means_ms"], strict=True))
++    changes = [(new - old) / old for old, new in pairs]
++    memory_change = (candidate["as_result_mib"] / reference["as_result_mib"] - 1
++                     if reference["as_result_mib"] else None)
++    repeat_spread = max(
++        (max(values) - min(values)) / (2 * statistics.median(values))
++        for values in (reference["gpu_trial_means_ms"], candidate["gpu_trial_means_ms"])
++    )
++    gpu_margin = max(0.03, repeat_spread)
++    outcome = {"paired_gpu_changes": changes, "as_memory_change": memory_change,
++               "measured_gpu_repeat_spread": repeat_spread, "gpu_decision_margin": gpu_margin,
++               "headless_fps_change": candidate["headless_fps"] / reference["headless_fps"] - 1}
++    if not captures or any(item["fraction_pixels_difference_gt_2"] > 0.001 for item in captures):
++        status = "visual_check_failed"
++    elif len(pairs) < 3:
++        status = "insufficient_repeats"
++    elif all(change > gpu_margin for change in changes):
++        status = "gpu_regression"
++    elif all(change < -gpu_margin for change in changes):
++        status = "gpu_gain"
++    elif memory_change is not None and memory_change <= -0.10 and max(changes) <= 0.02:
++        status = "memory_gain_within_gpu_tolerance"
++    else:
++        status = "no_repeatable_gain"
++    return {**outcome, "status": status}
++
++
++def recommend_layout(result):
++    summary, comparisons = result["measurements"], result["comparisons"]
++
++    def acceptable(mode):
++        comparison = comparisons[mode]
++        return (comparison["status"] in {"gpu_gain", "memory_gain_within_gpu_tolerance"}
++                and comparison["headless_fps_change"] >= -0.05)
++
++    if "static_reuse" in summary:
++        return "static_reuse" if acceptable("static_reuse") else "component"
++    baseline = "grouped" if acceptable("grouped") else "component"
++    qualified = [
++        mode for mode in ("mdlas", "hybrid", "mdlas_reuse")
++        if mode in summary and acceptable(mode)
++        and (baseline == "component" or acceptable(f"{mode}_vs_grouped"))
++        and (mode != "mdlas_reuse" or acceptable("mdlas_reuse_vs_mdlas"))
++    ]
++    return min(
++        qualified, key=lambda mode: (summary[mode]["gpu_ms"], summary[mode]["as_result_mib"])
++    ) if qualified else baseline
++
++
++def benchmark_scene(args, name, scene):
++    folder = args.output / name
++    folder.mkdir(exist_ok=True)
++    base = [str(scene), "--width", str(args.width), "--height", str(args.height),
++            "--max-bounces", str(args.bounces)]
++    if args.camera:
++        base += ["--camera", args.camera]
++    if args.fsr_loader:
++        base += ["--fsr-loader", str(args.fsr_loader)]
++    capture_args = ["--frames", "24"] if args.fsr_loader else []
++    timings = ["--benchmark", str(args.frames), "--warmup", str(args.warmup),
++               "--benchmark-step", str(args.step)]
++    modes = {mode: list(flags) for mode, flags in MODES.items()}
++    for asset in args.mdlas_asset:
++        modes["mdlas"] += ["--mdlas-asset", str(asset)]
++    if args.hybrid_asset:
++        modes["hybrid"] = MODES["mdlas"] + [
++            flag for asset in args.hybrid_asset for flag in ("--mdlas-asset", str(asset))
++        ]
++    if args.test_static_reuse:
++        modes = {"component": modes["component"],
++                 "static_reuse": modes["component"] + ["--reuse-static-as"]}
++    if args.test_native_mdlas_reuse:
++        modes["mdlas_reuse"] = modes["mdlas"] + ["--reuse-static-as"]
++    mlas_modes = {"mdlas", "hybrid", "mdlas_reuse"}
++    trials = {mode: [] for mode in modes}
++    active = list(modes)
++    for trial in range(args.trials):
++        order = active[trial % len(active):] + active[:trial % len(active)]
++        for mode in order:
++            if mode not in active:
++                continue
++            stem = folder / f"{mode}-{trial + 1}"
++            result = json.loads(run(args.executable, base + timings + modes[mode], stem.with_suffix(".log")))
++            stem.with_suffix(".json").write_text(json.dumps(result, indent=2), encoding="utf-8")
++            if result["adapter"] != args.adapter:
++                raise RuntimeError(f"Unexpected Vulkan device: {result['adapter']}")
++            if args.driver_info and result.get("vulkan_driver") != args.driver_info:
++                raise RuntimeError(f"Unexpected Vulkan driver: {result.get('vulkan_driver')}")
++            if mode in mlas_modes and not result["structure_counts"]["mdlas"]:
++                continue
++            trials[mode].append(result)
++            if result["max_enabled_mlas_levels"] == 0:
++                active = [layout for layout in active if layout not in mlas_modes]
++
++    summary = {mode: summarize(values) for mode, values in trials.items() if values}
++    result = {"scene": str(scene), "measurements": summary, "comparisons": {}}
++    candidates = [mode for mode in summary if mode != "component"]
++    for mode in candidates:
++        captures = []
++        for time in args.capture_time:
++            for layout in ("component", mode):
++                image = folder / f"{layout}-{time:g}.png"
++                if layout == "component" and image.exists() and mode != candidates[0]:
++                    continue
++                run(args.executable, base + modes[layout] + capture_args + ["--time", str(time), "--out", str(image)],
++                    image.with_suffix(".log"))
++            captures.append(compare_images(folder / f"component-{time:g}.png",
++                                           folder / f"{mode}-{time:g}.png"))
++        result["comparisons"][mode] = {"images": captures,
++                                       **classify(summary["component"], summary[mode], captures)}
++    for mode, reference in (
++        ("mdlas", "grouped"), ("hybrid", "grouped"),
++        ("mdlas_reuse", "grouped"), ("mdlas_reuse", "mdlas"),
++    ):
++        if mode in summary and reference in summary:
++            captures = [
++                compare_images(folder / f"{reference}-{time:g}.png", folder / f"{mode}-{time:g}.png")
++                for time in args.capture_time
++            ]
++            result["comparisons"][f"{mode}_vs_{reference}"] = {
++                "images": captures, **classify(summary[reference], summary[mode], captures)
++            }
++        elif mode in modes and mode not in summary:
++            supported = trials["component"][0]["max_enabled_mlas_levels"] > 0
++            result["comparisons"][mode] = {
++                "status": "empty_mdlas_plan" if supported else "driver_unsupported"
++            }
++    if args.test_static_reuse and not summary["static_reuse"]["static_as_reuse_enabled"]:
++        result["comparisons"]["static_reuse"]["status"] = "ineligible_static_reuse"
++    if "mdlas_reuse" in summary and not summary["mdlas_reuse"]["static_as_reuse_enabled"]:
++        for comparison in ("mdlas_reuse", "mdlas_reuse_vs_grouped", "mdlas_reuse_vs_mdlas"):
++            result["comparisons"][comparison]["status"] = "ineligible_static_reuse"
++
++    result["recommendation"] = recommend_layout(result)
++    selected_flags = modes[result["recommendation"]]
++    result["recommended_flags"] = selected_flags
++    if args.render_recommended:
++        image = folder / "recommended.png"
++        run(args.executable,
++            base + selected_flags + capture_args + ["--time", str(args.capture_time[0]), "--out", str(image)],
++            image.with_suffix(".log"))
++    return result
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--executable", required=True, type=lambda value: str(Path(value).resolve(strict=True)))
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--scene", action="append", required=True, metavar="NAME=PATH")
++    parser.add_argument("--adapter", default="AMD Radeon RX 9070")
++    parser.add_argument("--driver-info", help="Require this exact Vulkan driverInfo string in every run.")
++    parser.add_argument("--frames", type=int, default=400)
++    parser.add_argument("--warmup", type=int, default=60)
++    parser.add_argument("--trials", type=int, default=3)
++    parser.add_argument("--width", type=int, default=1280)
++    parser.add_argument("--height", type=int, default=720)
++    parser.add_argument("--bounces", type=int, default=3)
++    parser.add_argument("--step", type=float, default=1 / 60)
++    parser.add_argument("--camera")
++    parser.add_argument("--fsr-loader", type=lambda value: Path(value).resolve(strict=True))
++    parser.add_argument("--mdlas-asset", action="append", default=[],
++                        type=lambda value: Path(value).resolve(strict=True))
++    parser.add_argument("--hybrid-asset", action="append", default=[],
++                        type=lambda value: Path(value).resolve(strict=True),
++                        help="Measure the selected assets in a hybrid layout alongside native MDLAS.")
++    parser.add_argument("--test-static-reuse", action="store_true",
++                        help="A/B test unchanged BLAS/TLAS reuse against the component layout.")
++    parser.add_argument("--test-native-mdlas-reuse", action="store_true",
++                        help="Measure the full MDLAS layout with unchanged acceleration structures reused.")
++    parser.add_argument("--capture-time", type=float, action="append")
++    parser.add_argument("--render-recommended", action="store_true",
++                        help="Render the scene again with the layout selected by the measurements.")
++    args = parser.parse_args()
++    if args.hybrid_asset and (args.mdlas_asset or args.test_static_reuse):
++        parser.error("--hybrid-asset requires the full native MDLAS and grouped BLAS controls.")
++    if args.test_native_mdlas_reuse and (args.test_static_reuse or args.mdlas_asset):
++        parser.error("--test-native-mdlas-reuse requires the full native MDLAS control.")
++    if min(args.frames, args.trials, args.width, args.height) < 1 or min(args.bounces, args.warmup) < 0:
++        parser.error("Frames, trials and dimensions must be positive; warmup and bounces nonnegative.")
++    if not math.isfinite(args.step) or args.step < 0:
++        parser.error("The animation step must be finite and nonnegative.")
++    if args.fsr_loader and args.step != 0:
++        parser.error("--fsr-loader requires --step 0 for stationary temporal inputs.")
++    args.capture_time = args.capture_time or [0.0, 0.75, 1.5]
++    if not all(math.isfinite(time) for time in args.capture_time):
++        parser.error("Capture times must be finite.")
++    args.output = args.output.resolve()
++    args.output.mkdir(parents=True, exist_ok=True)
++    results = {}
++    for spec in args.scene:
++        name, separator, path = spec.partition("=")
++        if not separator or not name or name == ".." or not all(c.isalnum() or c in "_-" for c in name):
++            parser.error(f"Invalid scene spec: {spec}")
++        if name in results:
++            parser.error(f"Duplicate scene name: {name}")
++        results[name] = benchmark_scene(args, name, Path(path).resolve(strict=True))
++    (args.output / "summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
++    rows = []
++    for scene, result in results.items():
++        for mode, metrics in result["measurements"].items():
++            rows.append({"scene": scene, "mode": mode,
++                         **{key: value for key, value in metrics.items()
++                            if not isinstance(value, (list, dict))}})
++    with (args.output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
++        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/benchmark_sweep.py b/scripts/benchmark_sweep.py
+new file mode 100644
+index 0000000..ce2bd14
+--- /dev/null
++++ b/scripts/benchmark_sweep.py
+@@ -0,0 +1,90 @@
++"""Reproduce the RX 9070 MDLAS sensitivity sweep on the Newton cradle asset."""
++
++import argparse
++import csv
++import json
++from pathlib import Path
++import subprocess
++import sys
++
++
++ROOT = Path(__file__).resolve().parents[1]
++SCRIPTS = ROOT / "scripts"
++CRADLE = ROOT / "objects" / "newtons_cradle.gltf"
++NEAR_CAMERA = "22,9,27,10,4,10"
++
++
++def build_scene(path, count, columns, speed, static_fraction, phases):
++    # A fixed footprint makes density comparisons meaningful at the same camera distance.
++    spacing = 620 / (columns - 1)
++    subprocess.run(
++        [sys.executable, str(SCRIPTS / "generate_instances.py"), str(path),
++         "--asset", str(CRADLE), "--count", str(count), "--columns", str(columns),
++         "--spacing", str(spacing), "--speed", str(speed), "--phases", str(phases)],
++        check=True, stdout=subprocess.DEVNULL,
++    )
++    if static_fraction:
++        scene = json.loads(path.read_text(encoding="utf-8"))
++        for index, node in enumerate(scene["nodes"]):
++            # Interleave the static meshes with animated meshes over the whole scene.
++            if (index * 37) % 100 < static_fraction:
++                node["extras"]["animationSpeed"] = 0
++        path.write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--executable", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--driver-info", required=True)
++    args = parser.parse_args()
++    args.output = args.output.resolve()
++    args.output.mkdir(parents=True, exist_ok=False)
++
++    scenarios = [
++        ("reference", 1024, 32, 1, 0, 10, None),
++        ("density_256", 256, 16, 1, 0, 10, None),
++        ("density_4096", 4096, 64, 1, 0, 10, None),
++        ("slow", 1024, 32, 0.25, 0, 10, None),
++        ("fast", 1024, 32, 4, 0, 10, None),
++        ("half_static", 1024, 32, 1, 50, 10, None),
++        ("all_static", 1024, 32, 1, 100, 10, None),
++        ("near", 1024, 32, 1, 0, 10, NEAR_CAMERA),
++        ("near_dense", 4096, 64, 1, 0, 10, NEAR_CAMERA),
++        ("many_poses", 1024, 32, 1, 0, 100, None),
++    ]
++    rows = []
++    with (args.output / "sweep.csv").open("w", encoding="utf-8", newline="") as stream:
++        writer = None
++        for name, count, columns, speed, static_fraction, phases, camera in scenarios:
++            path = args.output / f"{name}.gltf"
++            build_scene(path, count, columns, speed, static_fraction, phases)
++            opts = ["--camera", camera] if camera else []
++            if static_fraction == 100:
++                opts += ["--test-native-mdlas-reuse"]
++            out = args.output / name
++            subprocess.run(
++                [sys.executable, str(SCRIPTS / "benchmark_matrix.py"),
++                 "--executable", str(args.executable), "--driver-info", args.driver_info,
++                 "--output", str(out), "--scene", f"{name}={path}", *opts],
++                check=True,
++            )
++            result = json.loads((out / "summary.json").read_text(encoding="utf-8"))[name]
++            row = {
++                "scene": name, "instances": count, "footprint_edge": 620, "animation_speed": speed,
++                "static_percent": static_fraction, "phase_groups": phases, "camera": camera or "overview",
++                "classical_gpu_ms": result["measurements"]["component"]["gpu_ms"],
++                "mdlas_gpu_ms": result["measurements"]["mdlas"]["gpu_ms"],
++                "mdlas_outcome": result["comparisons"]["mdlas"]["status"],
++                "recommendation": result["recommendation"],
++            }
++            if writer is None:
++                writer = csv.DictWriter(stream, fieldnames=row)
++                writer.writeheader()
++            writer.writerow(row)
++            stream.flush()
++            print(f"{name}: {row['recommendation']}", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/fsr_probe.cpp b/scripts/fsr_probe.cpp
+new file mode 100644
+index 0000000..e98760f
+--- /dev/null
++++ b/scripts/fsr_probe.cpp
+@@ -0,0 +1,196 @@
++#include <volk.h>
++
++#include <api/include/ffx_api.h>
++#include <api/include/vk/ffx_api_vk.h>
++#include <upscalers/include/ffx_upscale.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace
++{
++void Check(int result, const char* operation)
++{
++    if (result != 0)
++    {
++        throw std::runtime_error(std::string(operation) + " returned " + std::to_string(result));
++    }
++}
++
++struct Vulkan
++{
++    VkInstance instance{};
++    VkDevice device{};
++
++    ~Vulkan()
++    {
++        if (device)
++        {
++            vkDestroyDevice(device, nullptr);
++        }
++        if (instance)
++        {
++            vkDestroyInstance(instance, nullptr);
++        }
++    }
++
++    VkPhysicalDevice Create()
++    {
++        Check(volkInitialize(), "volkInitialize");
++        VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++        application.apiVersion = VK_API_VERSION_1_3;
++        VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++        instanceInfo.pApplicationInfo = &application;
++        Check(vkCreateInstance(&instanceInfo, nullptr, &instance), "vkCreateInstance");
++        volkLoadInstance(instance);
++
++        uint32_t count = 0;
++        Check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "physical device count");
++        std::vector<VkPhysicalDevice> adapters(count);
++        Check(vkEnumeratePhysicalDevices(instance, &count, adapters.data()), "enumerate adapters");
++        for (const auto physical : adapters)
++        {
++            VkPhysicalDeviceProperties properties{};
++            vkGetPhysicalDeviceProperties(physical, &properties);
++            if (std::strcmp(properties.deviceName, "AMD Radeon RX 9070") == 0)
++            {
++                std::printf("adapter=%s\n", properties.deviceName);
++                CreateDevice(physical);
++                return physical;
++            }
++        }
++        throw std::runtime_error("AMD Radeon RX 9070 was not found");
++    }
++
++    void CreateDevice(VkPhysicalDevice physical)
++    {
++        uint32_t count = 0;
++        vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
++        std::vector<VkQueueFamilyProperties> families(count);
++        vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
++        const auto graphicsCompute = std::find_if(families.begin(), families.end(), [](const auto& family) {
++            const VkQueueFlags flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
++            return (family.queueFlags & flags) == flags;
++        });
++        if (graphicsCompute == families.end())
++        {
++            throw std::runtime_error("No graphics and compute queue");
++        }
++
++        const char* extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
++                                    VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME};
++        VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
++        VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &derivatives};
++        VkPhysicalDeviceVulkan13Features features13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &matrix};
++        VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &features13};
++        VkPhysicalDeviceVulkan11Features features11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &features12};
++        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features11};
++        vkGetPhysicalDeviceFeatures2(physical, &features);
++
++        const float priority = 1.0f;
++        VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++        queue.queueFamilyIndex = static_cast<uint32_t>(graphicsCompute - families.begin());
++        queue.queueCount = 1;
++        queue.pQueuePriorities = &priority;
++        VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features};
++        deviceInfo.queueCreateInfoCount = 1;
++        deviceInfo.pQueueCreateInfos = &queue;
++        deviceInfo.enabledExtensionCount = static_cast<uint32_t>(std::size(extensions));
++        deviceInfo.ppEnabledExtensionNames = extensions;
++        Check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "vkCreateDevice");
++        volkLoadDevice(device);
++    }
++};
++
++void Probe(const std::filesystem::path& loader)
++{
++    Vulkan vulkan;
++    const auto physical = vulkan.Create();
++    const auto library = LoadLibraryExW(loader.c_str(), nullptr,
++                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    if (!library)
++    {
++        throw std::runtime_error("LoadLibraryExW failed: " + std::to_string(GetLastError()));
++    }
++    const auto query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(library, "ffxQuery"));
++    const auto create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(library, "ffxCreateContext"));
++    const auto destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(library, "ffxDestroyContext"));
++    if (!query || !create || !destroy)
++    {
++        throw std::runtime_error("Missing FSR API entry points");
++    }
++
++    VkDeviceContext device{vulkan.device, physical, vkGetDeviceProcAddr};
++    uint64_t count = 0;
++    ffxQueryDescGetVersions versions{{FFX_API_QUERY_DESC_TYPE_GET_VERSIONS},
++                                     FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &device, &count};
++    Check(query(nullptr, &versions.header), "enumerate FSR version count");
++    std::vector<uint64_t> ids(count);
++    std::vector<const char*> names(count);
++    versions.versionIds = ids.data();
++    versions.versionNames = names.data();
++    Check(query(nullptr, &versions.header), "enumerate FSR versions");
++    uint64_t requested = 0;
++    for (uint64_t index = 0; index < count; ++index)
++    {
++        std::printf("available=%s\n", names[index]);
++        if (std::strstr(names[index], "4.1.2"))
++        {
++            requested = ids[index];
++        }
++    }
++    if (!requested)
++    {
++        throw std::runtime_error("FSR Upscaling 4.1.2 is unavailable");
++    }
++
++    ffxOverrideVersion overrideVersion{{FFX_API_DESC_TYPE_OVERRIDE_VERSION}, requested};
++    ffxCreateBackendVKDesc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, &overrideVersion.header}, device};
++    ffxCreateContextDescUpscale description{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &backend.header},
++                                          FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE,
++                                          {1280, 720}, {1920, 1080}, nullptr};
++    ffxContext context = nullptr;
++    Check(create(&context, &description.header, nullptr), "create upscaling context");
++    ffxQueryGetProviderVersion provider{{FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION}};
++    const auto providerResult = query(&context, &provider.header);
++    const bool expectedProvider = provider.versionName && provider.versionId == requested;
++    if (provider.versionName)
++    {
++        std::printf("provider=%s\n", provider.versionName);
++    }
++    Check(destroy(&context, nullptr), "destroy upscaling context");
++    Check(providerResult, "query active provider");
++    if (!expectedProvider)
++    {
++        throw std::runtime_error("Unexpected active provider");
++    }
++    FreeLibrary(library);
++    std::puts("upscaling_context=created_and_destroyed; render=1280x720; output=1920x1080");
++}
++} // namespace
++
++int wmain(int argc, wchar_t** argv)
++{
++    if (argc != 2)
++    {
++        std::fputs("Usage: asp_fsr_probe <amd_fidelityfx_loader_vk.dll>\n", stderr);
++        return 2;
++    }
++    try
++    {
++        Probe(std::filesystem::absolute(argv[1]));
++        return 0;
++    }
++    catch (const std::exception& error)
++    {
++        std::fprintf(stderr, "error: %s\n", error.what());
++        return 1;
++    }
++}
+diff --git a/scripts/prepare_workloads.py b/scripts/prepare_workloads.py
+new file mode 100644
+index 0000000..7df7ef3
+--- /dev/null
++++ b/scripts/prepare_workloads.py
+@@ -0,0 +1,115 @@
++"""Download pinned glTF samples and prepare repeatable RT workload scenes."""
++
++import argparse
++import json
++import math
++from pathlib import Path
++import struct
++import subprocess
++import sys
++from urllib.request import urlopen
++
++
++SCRIPTS = Path(__file__).resolve().parent
++CRADLE = SCRIPTS.parent / "objects" / "newtons_cradle.gltf"
++KHRONOS = ("https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/"
++           "e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea/Models")
++KENNEY_MIRROR = ("https://raw.githubusercontent.com/Hidencod/tge-assets/"
++                 "e5bd31ec8b339b25d66dd5816a21dd517bd1ae87/packs")
++
++
++def download(url, path):
++    if not path.is_file():
++        with urlopen(url, timeout=30) as response:
++            data = response.read()
++        if not data.startswith(b"glTF"):
++            raise ValueError(f"Not a binary glTF: {url}")
++        path.write_bytes(data)
++    return path
++
++
++def swaying_tree(source, target):
++    data = source.read_bytes()
++    json_size, json_type = struct.unpack_from("<II", data, 12)
++    binary_size, binary_type = struct.unpack_from("<II", data, 20 + json_size)
++    if json_type != 0x4E4F534A or binary_type != 0x004E4942:
++        raise ValueError("Unexpected GLB chunk layout")
++    scene = json.loads(data[20:20 + json_size])
++    binary = bytearray(data[28 + json_size:28 + json_size + binary_size])
++    root, = scene["scenes"][scene.get("scene", 0)]["nodes"]
++    node = scene["nodes"][root]
++    if "matrix" in node or node.get("rotation", [0, 0, 0, 1]) != [0, 0, 0, 1]:
++        raise ValueError("Expected an unrotated root for the wind proxy")
++
++    def accessor(values, kind, count):
++        offset = len(binary)
++        binary.extend(struct.pack(f"<{len(values)}f", *values))
++        views = scene["bufferViews"]
++        accessors = scene["accessors"]
++        description = {"bufferView": len(views), "type": kind,
++                       "componentType": 5126, "count": count}
++        if kind == "SCALAR":
++            description.update(min=[min(values)], max=[max(values)])
++        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(binary) - offset})
++        accessors.append(description)
++        return len(accessors) - 1
++
++    time = accessor([0, 0.5, 1, 1.5, 2], "SCALAR", 5)
++    quaternions = [value for angle in (0, 0.12, 0, -0.12, 0)
++                   for value in (0, 0, math.sin(angle / 2), math.cos(angle / 2))]
++    rotation = accessor(quaternions, "VEC4", 5)
++    scene["animations"] = [{"name": "Rigid wind proxy",
++                            "samplers": [{"input": time, "output": rotation, "interpolation": "LINEAR"}],
++                            "channels": [{"sampler": 0, "target": {"node": root, "path": "rotation"}}]}]
++    scene["buffers"][0]["byteLength"] = len(binary)
++    document = json.dumps(scene, separators=(",", ":")).encode("utf-8")
++    document += b" " * (-len(document) % 4)
++    target.write_bytes(struct.pack("<4sIIII", b"glTF", 2, 28 + len(document) + len(binary),
++                                   len(document), json_type) + document
++                       + struct.pack("<II", len(binary), binary_type) + binary)
++    return target
++
++
++def generate(output, name, assets, count, columns, spacing, phases=1, speed=1):
++    commands = [sys.executable, str(SCRIPTS / "generate_instances.py")]
++    for asset in assets:
++        commands += ["--asset", str(asset)]
++    subprocess.run(commands + ["--count", str(count), "--columns", str(columns),
++                               "--spacing", str(spacing), "--phases", str(phases),
++                               "--speed", str(speed), "--seed", "123", str(output / (name + ".gltf"))],
++                   check=True)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    output = args.output.resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    models = {}
++    for model in ("CesiumMan", "ToyCar", "AntiqueCamera", "Box"):
++        models[model] = download(f"{KHRONOS}/{model}/glTF-Binary/{model}.glb", output / f"{model}.glb")
++    for collection, model in [("nature-kit", "tree-detailed"), ("nature-kit", "ground-grass"),
++                              ("city-kit-suburban", "building-type-a"), ("city-kit-suburban", "building-type-b"),
++                              ("city-kit-roads", "light-square"), ("city-kit-roads", "road-straight")]:
++        models[model] = download(f"{KENNEY_MIRROR}/{collection}/{model}.glb", output / f"{model}.glb")
++    tree = models["tree-detailed"]
++    windy = swaying_tree(tree, output / "tree-wind-proxy.glb")
++    generate(output, "cradles-static", [CRADLE], 10000, 100, 20, speed=0)
++    generate(output, "cradles-phases100", [CRADLE], 10000, 100, 20, phases=100)
++    generate(output, "characters", [models["CesiumMan"]], 256, 16, 2, phases=8)
++    generate(output, "cars", [models["ToyCar"]], 256, 16, 1, speed=0)
++    generate(output, "props", [models["AntiqueCamera"]], 256, 16, 1, speed=0)
++    generate(output, "hybrid-control", [CRADLE, models["Box"]], 32, 8, 20, phases=2)
++    generate(output, "foliage-static", [tree], 4096, 64, 2, speed=0)
++    generate(output, "foliage-wind-proxy", [windy], 4096, 64, 2, phases=8)
++    generate(output, "buildings", [models["building-type-a"], models["building-type-b"]], 1024, 32, 3, speed=0)
++    generate(output, "street-furniture", [models["light-square"]], 2048, 64, 1, speed=0)
++    generate(output, "terrain-roads", [models["ground-grass"], models["road-straight"]], 4096, 64, 1, speed=0)
++    generate(output, "dense-mixed", [windy, models["building-type-a"], models["CesiumMan"],
++                                     models["ToyCar"], models["light-square"], models["road-straight"]],
++             4096, 64, 2, phases=8)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/reassess_benchmarks.py b/scripts/reassess_benchmarks.py
+new file mode 100644
+index 0000000..5d6f539
+--- /dev/null
++++ b/scripts/reassess_benchmarks.py
+@@ -0,0 +1,73 @@
++"""Reapply the layout selection policy to measurements already stored on disk."""
++
++import argparse
++import csv
++import json
++from pathlib import Path
++
++from benchmark_matrix import classify, compare_images, recommend_layout
++
++
++def reassess(summary_file):
++    results = json.loads(summary_file.read_text(encoding="utf-8"))
++    for scene, result in results.items():
++        metrics = result["measurements"]
++        comparisons = result["comparisons"]
++        legacy_key = "mdlas_reuse_vs_grouped"
++        if {"mdlas_reuse", "grouped"} <= metrics.keys() and legacy_key not in comparisons:
++            folder = summary_file.parent / scene
++            comparisons[legacy_key] = {
++                "images": [
++                    compare_images(image, folder / image.name.replace("grouped-", "mdlas_reuse-", 1))
++                    for image in sorted(folder.glob("grouped-*.png"))
++                ]
++            }
++        for key, prior in comparisons.items():
++            if "images" not in prior:
++                continue
++            candidate, _, reference = key.partition("_vs_")
++            comparison = classify(metrics[reference or "component"], metrics[candidate], prior["images"])
++            if candidate in {"static_reuse", "mdlas_reuse"} and not metrics[candidate]["static_as_reuse_enabled"]:
++                comparison["status"] = "ineligible_static_reuse"
++            comparisons[key] = {"images": prior["images"], **comparison}
++        recommendation = recommend_layout(result)
++        if recommendation != result["recommendation"]:
++            result["recommended_flags_before_reassessment"] = result.pop("recommended_flags", None)
++            result["recommendation_before_reassessment"] = result["recommendation"]
++        result["recommendation"] = recommendation
++    return results
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--root", type=Path, required=True, help="Common directory for the original runs.")
++    parser.add_argument("--matrix", type=Path, action="append", required=True,
++                        help="Directory under --root containing one or more original summaries.")
++    parser.add_argument("--output", type=Path, required=True, help="New directory for the reports.")
++    args = parser.parse_args()
++    files = sorted({file for matrix in args.matrix for file in (args.root / matrix).rglob("summary.json")})
++    if not files:
++        parser.error("No summary.json files found.")
++
++    args.output.mkdir(parents=True, exist_ok=False)
++    all_results = {}
++    rows = []
++    for file in files:
++        case = file.parent.relative_to(args.root).as_posix()
++        all_results[case] = reassess(file)
++        for scene, result in all_results[case].items():
++            for mode, metrics in result["measurements"].items():
++                outcome = result["comparisons"].get(mode, {})
++                rows.append({"case": case, "scene": scene, "mode": mode,
++                             "recommendation": result["recommendation"], "outcome": outcome.get("status", "reference"),
++                             **{key: value for key, value in metrics.items() if not isinstance(value, (list, dict))}})
++    (args.output / "decisions.json").write_text(json.dumps(all_results, indent=2), encoding="utf-8")
++    columns = list(dict.fromkeys(column for row in rows for column in row))
++    with (args.output / "mesures.csv").open("w", encoding="utf-8", newline="") as stream:
++        writer = csv.DictWriter(stream, fieldnames=columns)
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/shaders/common.hlsli b/shaders/common.hlsli
+index b0edd9b..b930027 100644
+--- a/shaders/common.hlsli
++++ b/shaders/common.hlsli
+@@ -14,9 +14,9 @@ struct FrameConstants
+     float3 cameraUp;
+     uint maxBounces;
+     float3 sunDirection; // direction the light travels
+-    uint outputIndex;
++    float jitterX;
+     float3 sunColor;
+-    uint geometryTableIndex;
++    float jitterY;
+     float3 skyTopColor;
+     float ambientIntensity;
+     float3 skyBottomColor;
+diff --git a/shaders/raytracing_vulkan.hlsl b/shaders/raytracing_vulkan.hlsl
+index 4ce9c55..0954353 100644
+--- a/shaders/raytracing_vulkan.hlsl
++++ b/shaders/raytracing_vulkan.hlsl
+@@ -4,6 +4,9 @@
+ [[vk::binding(1, 1)]] RaytracingAccelerationStructure g_scene;
+ [[vk::binding(2, 1)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> g_output;
+ [[vk::binding(3, 1)]] StructuredBuffer<GeometryInfo> g_geometryTable;
++#ifdef ASP_FSR_INPUTS
++[[vk::binding(4, 1)]] [[vk::image_format("r32f")]] RWTexture2D<float> g_depth;
++#endif
+ 
+ #include "raytracing_common.hlsli"
+ 
+@@ -19,6 +22,9 @@ struct RayPayload
+     float3 reflectionDirection;
+     float reflectivity;
+     uint hit;
++#ifdef ASP_FSR_INPUTS
++    float hitDistance;
++#endif
+ };
+ 
+ // Bounds the bounce-chain arrays below, and so is the effective ceiling on --max-bounces.
+@@ -28,7 +34,11 @@ static const uint kMaxBounceChain = 31;
+ void RayGeneration()
+ {
+     const uint2 pixel = DispatchRaysIndex().xy;
+-    const float2 uv = (float2(pixel) + 0.5) / float2(DispatchRaysDimensions().xy);
++    float2 samplePosition = float2(pixel) + 0.5;
++#ifdef ASP_FSR_INPUTS
++    samplePosition += float2(g_frame.jitterX, g_frame.jitterY);
++#endif
++    const float2 uv = samplePosition / float2(DispatchRaysDimensions().xy);
+     const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+ 
+     RayDesc ray;
+@@ -49,6 +59,13 @@ void RayGeneration()
+     {
+         RayPayload payload;
+         TraceRay(g_scene, RAY_FLAG_NONE, 0xFF, 0, 0, 0, ray, payload);
++#ifdef ASP_FSR_INPUTS
++        if (depth == 0)
++        {
++            const float cameraDepth = payload.hitDistance * dot(ray.Direction, g_frame.cameraForward);
++            g_depth[pixel] = payload.hit != 0 ? 0.1 / max(0.1, cameraDepth) : 0.0;
++        }
++#endif
+ 
+         chainColor[chainLength] = payload.color;
+         chainAlbedo[chainLength] = payload.albedo;
+@@ -81,6 +98,9 @@ void Miss(inout RayPayload payload)
+ {
+     payload.color = SampleSky(WorldRayDirection());
+     payload.hit = 0;
++#ifdef ASP_FSR_INPUTS
++    payload.hitDistance = 0.0;
++#endif
+ }
+ 
+ [shader("closesthit")]
+@@ -95,4 +115,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
+     payload.reflectionDirection = shading.reflectionDirection;
+     payload.reflectivity = shading.reflectivity;
+     payload.hit = 1;
++#ifdef ASP_FSR_INPUTS
++    payload.hitDistance = RayTCurrent();
++#endif
+ }
+diff --git a/src/app.cpp b/src/app.cpp
+index f6441f2..227a2c0 100644
+--- a/src/app.cpp
++++ b/src/app.cpp
+@@ -104,6 +104,8 @@ App::App(Options options) : m_options(std::move(options)), m_width(m_options.wid
+     backendOptions.vsync = m_options.vsync;
+     backendOptions.mlasFullBarriers = m_options.mlasFullBarriers;
+     backendOptions.measureFrameTime = m_options.benchmarkFrames != 0;
++    backendOptions.reuseStaticAs = m_options.reuseStaticAs;
++    backendOptions.fsrLoader = m_options.fsrLoader;
+     m_backend = CreateRenderBackend(backendOptions, m_window.get());
+     printf("Adapter: %s\n", m_backend->Capabilities().adapter.c_str());
+     if (m_window)
+@@ -185,23 +187,61 @@ int App::Run()
+ 
+ int App::RunBenchmark()
+ {
++    using Clock = std::chrono::steady_clock;
++    std::vector<double> cpuSubmitMs;
+     std::vector<double> frameMs;
+     std::vector<double> blasMs;
++    std::vector<double> blasRebuildMs;
++    std::vector<double> blasRefitMs;
++    std::vector<double> mdlasMs;
++    std::vector<double> tlasMs;
+     std::vector<double> mlasTlasMs;
++    std::vector<double> asTotalMs;
+     std::vector<double> traceMs;
++    std::vector<double> fsrMs;
++    uint64_t submittedFrames = 0;
+     while (frameMs.size() < m_options.benchmarkFrames)
+     {
+-        const auto completed = RenderFrame(m_options.time);
++        const float time = m_options.time + static_cast<float>(submittedFrames) * m_options.benchmarkStep;
++        const auto start = Clock::now();
++        const auto completed = RenderFrame(time);
++        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
++        if (submittedFrames >= m_options.warmupFrames && cpuSubmitMs.size() < m_options.benchmarkFrames)
++        {
++            cpuSubmitMs.push_back(elapsed);
++        }
++        ++submittedFrames;
+         if (completed && completed->frameId >= m_options.warmupFrames)
+         {
++            if (completed->frameId != m_options.warmupFrames + frameMs.size())
++            {
++                Fatal("A benchmark frame is missing GPU timestamps.");
++            }
+             frameMs.push_back(completed->frameMs);
+-            blasMs.push_back(completed->blasMs);
+-            mlasTlasMs.push_back(completed->mlasTlasMs);
++            const auto& as = completed->accelerationStructures;
++            blasMs.push_back(as.blasMs);
++            if (as.buildRecorded && m_backend->Diagnostics().animatedBlasCount > 0)
++            {
++                auto& samples = as.blasRebuild ? blasRebuildMs : blasRefitMs;
++                samples.push_back(as.blasMs);
++            }
++            mdlasMs.push_back(as.mdlasMs);
++            tlasMs.push_back(as.tlasMs);
++            mlasTlasMs.push_back(as.mdlasMs + as.tlasMs);
++            asTotalMs.push_back(as.blasMs + as.mdlasMs + as.tlasMs);
+             traceMs.push_back(completed->traceMs);
++            if (completed->fsrMs)
++            {
++                fsrMs.push_back(*completed->fsrMs);
++            }
+         }
+     }
+     m_backend->WaitIdle();
+     const auto timingStats = [](const std::vector<double>& samples) {
++        if (samples.empty())
++        {
++            return nlohmann::json{{"mean", nullptr}, {"median", nullptr}, {"all", samples}};
++        }
+         const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
+         std::vector<double> sorted = samples;
+         std::sort(sorted.begin(), sorted.end());
+@@ -235,14 +275,44 @@ int App::RunBenchmark()
+                                      {"total", memory(total)}};
+     nlohmann::json gpuTimings{{"frame", timingStats(frameMs)},
+                               {"blas_build_refit", timingStats(blasMs)},
++                              {"blas_periodic_rebuild", timingStats(blasRebuildMs)},
++                              {"blas_refit", timingStats(blasRefitMs)},
++                              {"mdlas_build", timingStats(mdlasMs)},
++                              {"tlas_build", timingStats(tlasMs)},
+                               {"mlas_tlas_build", timingStats(mlasTlasMs)},
+-                              {"ray_tracing", timingStats(traceMs)}};
++                              {"total_as_passes", timingStats(asTotalMs)},
++                              {"ray_tracing", timingStats(traceMs)},
++                              {"fsr_upscaling", timingStats(fsrMs)}};
++    nlohmann::json localMemory;
++    if (const auto heap = m_backend->LocalMemory())
++    {
++        localMemory = {{"usage", heap->usageBytes}, {"budget", heap->budgetBytes}};
++    }
++    nlohmann::json initialBuild;
++    if (const auto initial = m_backend->InitialAsTimes())
++    {
++        initialBuild = {{"blas", initial->blasMs}, {"mdlas", initial->mdlasMs}, {"tlas", initial->tlasMs}};
++    }
+     m_benchmarkJson = nlohmann::json{{"adapter", m_backend->Capabilities().adapter},
++                                     {"vulkan_driver", m_backend->Capabilities().driverInfo},
++                                     {"max_enabled_mlas_levels", m_backend->Capabilities().maxMlasLevels},
+                                      {"benchmark_frames", m_options.benchmarkFrames},
+                                      {"warmup_frames", m_options.warmupFrames},
++                                     {"animation_start_seconds", m_options.time},
++                                     {"animation_step_seconds", m_options.benchmarkStep},
++                                     {"static_as_reuse_enabled", diagnostics.canReuseStaticAs},
++                                     {"fsr_upscaling", !m_options.fsrLoader.empty()},
+                                      {"width", m_width},
+                                      {"height", m_height},
++                                     {"max_bounces", m_options.maxBounces},
++                                     {"cpu_submit_wall_ms", timingStats(cpuSubmitMs)},
+                                      {"gpu_ms", std::move(gpuTimings)},
++                                     {"initial_as_build_gpu_ms", std::move(initialBuild)},
++                                     {"device_local_memory_after_drain_bytes", std::move(localMemory)},
++                                     {"structure_counts", {{"blas", diagnostics.blases.size()},
++                                                           {"animated_blas", diagnostics.animatedBlasCount},
++                                                           {"mdlas", diagnostics.mlases.size()},
++                                                           {"tlas_instances", diagnostics.plan.instances.size()}}},
+                                      {"acceleration_structure_memory_bytes", std::move(accelStructMemory)}}
+                           .dump();
+     return 0;
+diff --git a/src/backends/vulkan/backend.cpp b/src/backends/vulkan/backend.cpp
+index b27b384..0af8030 100644
+--- a/src/backends/vulkan/backend.cpp
++++ b/src/backends/vulkan/backend.cpp
+@@ -29,6 +29,9 @@
+ #include "backends/vulkan/render/deform.h"
+ #include "backends/vulkan/render/raytracer.h"
+ #include "backends/vulkan/render/asset_gpu.h"
++#ifdef ASP_FSR_VULKAN
++#include "backends/vulkan/render/fsr_upscaler.h"
++#endif
+ 
+ #include <imgui.h>
+ #include <imgui_impl_vulkan.h>
+@@ -48,6 +51,8 @@ public:
+ 
+     const BackendCapabilities& Capabilities() const override { return m_capabilities; }
+     const RenderDiagnostics& Diagnostics() const override { return m_diagnostics; }
++    std::optional<DeviceLocalMemory> LocalMemory() const override;
++    std::optional<AccelerationStructurePassTimes> InitialAsTimes() const override { return m_accelStruct.InitialAsTimes(); }
+     void SetScene(const Scene& scene, DeformMode deformMode, const AccelStructPlan& plan) override;
+     void RebuildAccelStructs(const AccelStructPlan& plan) override;
+     void Resize(uint32_t width, uint32_t height) override;
+@@ -75,6 +80,9 @@ private:
+     RayTracer m_rayTracer;
+     SwapChain m_swapChain;
+     Image m_output;
++#ifdef ASP_FSR_VULKAN
++    std::unique_ptr<FsrUpscaler> m_upscaler;
++#endif
+     bool m_present = false;
+     bool m_guiCreated = false;
+     bool m_imguiRenderer = false;
+@@ -82,19 +90,55 @@ private:
+     VkQueryPool m_frameQueries = VK_NULL_HANDLE;
+ };
+ 
++std::optional<DeviceLocalMemory> VulkanBackend::LocalMemory() const
++{
++    if (!m_gpu.MemoryBudgetEnabled())
++    {
++        return std::nullopt;
++    }
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
++    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
++    vkGetPhysicalDeviceMemoryProperties2(m_gpu.PhysicalDevice(), &memory);
++    DeviceLocalMemory local;
++    for (uint32_t index = 0; index < memory.memoryProperties.memoryHeapCount; ++index)
++    {
++        if (memory.memoryProperties.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++        {
++            local.usageBytes += budget.heapUsage[index];
++            local.budgetBytes += budget.heapBudget[index];
++        }
++    }
++    return local;
++}
++
+ VulkanBackend::VulkanBackend(const BackendOptions& options, Window* window) : m_options(options)
+ {
+-    m_gpu.Create(options.debugLayer, window != nullptr);
++    const bool upscaling = !options.fsrLoader.empty();
++#ifndef ASP_FSR_VULKAN
++    if (upscaling)
++    {
++        Fatal("--fsr-loader requires a build configured with ASP_FSR_SDK_ROOT.");
++    }
++#endif
++    m_gpu.Create(options.debugLayer, window != nullptr, upscaling);
+     m_capabilities.adapter = m_gpu.AdapterName();
++    m_capabilities.driverInfo = m_gpu.DriverInfo();
+     m_capabilities.maxMlasLevels = m_gpu.MlasEnabled() ? kMaxMlasLevels : 0;
+ 
+-    m_rayTracer.Create(m_gpu);
++    m_rayTracer.Create(m_gpu, upscaling);
+     CreateOutput(options.width, options.height);
++#ifdef ASP_FSR_VULKAN
++    if (upscaling)
++    {
++        m_upscaler = std::make_unique<FsrUpscaler>();
++        m_upscaler->Create(m_gpu, options.fsrLoader, options.width, options.height);
++    }
++#endif
+     if (options.measureFrameTime)
+     {
+         VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+         info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+-        info.queryCount = Gpu::kFrameCount * 2;
++        info.queryCount = Gpu::kFrameCount * (upscaling ? 3u : 2u);
+         VK_CHECK(vkCreateQueryPool(m_gpu.Device(), &info, nullptr, &m_frameQueries));
+     }
+     if (window)
+@@ -127,9 +171,10 @@ void VulkanBackend::CreateOutput(uint32_t width, uint32_t height)
+     m_output = m_gpu.CreateImage2D(VK_FORMAT_R8G8B8A8_UNORM, width, height,
+                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "RayTracingOutput");
+     VkCommandBuffer commandBuffer = m_gpu.Begin();
++    const VkPipelineStageFlags2 outputStage = m_options.fsrLoader.empty() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
++                                                                         : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+     Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-                      VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+-                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++                      VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, outputStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+     m_gpu.EndAndSubmit();
+ }
+ 
+@@ -256,6 +301,11 @@ void VulkanBackend::CaptureStructureDiagnostics()
+         m_diagnostics.deformedPrimitiveCount += deformer.PrimitiveCount();
+         m_diagnostics.deformedVertexCount += deformer.VertexCount();
+     }
++    m_diagnostics.canReuseStaticAs = m_options.reuseStaticAs && m_diagnostics.deformedPrimitiveCount == 0 &&
++        std::none_of(m_scene->PlaybackGroups().begin(), m_scene->PlaybackGroups().end(),
++                     [this](const PlaybackGroup& group) {
++                         return group.parameters.speed != 0.0f && !m_scene->Asset(group.assetId).animations.empty();
++                     });
+     CaptureFrameDiagnostics();
+ }
+ 
+@@ -296,31 +346,39 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+         Resize(m_options.width, m_options.height);
+         return std::nullopt;
+     }
+-    const uint32_t queryBase = ring * 2;
++    const bool upscaling = !m_options.fsrLoader.empty();
++    const uint32_t queryCount = upscaling ? 3u : 2u;
++    const uint32_t queryBase = ring * queryCount;
++    const uint32_t endQuery = queryCount - 1;
+     if (m_frameQueries != VK_NULL_HANDLE)
+     {
+         if (m_frameNumber >= Gpu::kFrameCount)
+         {
+-            uint64_t timestamps[2]{};
+-            if (vkGetQueryPoolResults(m_gpu.Device(), m_frameQueries, queryBase, 2, sizeof(timestamps), timestamps,
++            uint64_t timestamps[3]{};
++            if (vkGetQueryPoolResults(m_gpu.Device(), m_frameQueries, queryBase, queryCount, sizeof(timestamps), timestamps,
+                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+             {
+                 completed = CompletedFrameTimings{};
+                 completed->frameId = m_frameNumber - Gpu::kFrameCount;
+-                completed->frameMs = (timestamps[1] - timestamps[0]) * m_gpu.TimestampPeriodNs() * 1e-6;
++                const double msPerTick = m_gpu.TimestampPeriodNs() * 1e-6;
++                completed->frameMs = (timestamps[endQuery] - timestamps[0]) * msPerTick;
++                if (upscaling)
++                {
++                    completed->fsrMs = (timestamps[endQuery] - timestamps[1]) * msPerTick;
++                }
+             }
+         }
+-        vkCmdResetQueryPool(commandBuffer, m_frameQueries, queryBase, 2);
++        vkCmdResetQueryPool(commandBuffer, m_frameQueries, queryBase, queryCount);
+         vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase);
+     }
+ 
+-    m_accelStruct.SetDebugVisualization(frame.debug.selection);
++    const bool debugChanged = m_accelStruct.SetDebugVisualization(frame.debug.selection);
+     for (size_t index = 0; index < m_scene->PlaybackGroups().size(); ++index)
+     {
+         const auto& group = m_scene->PlaybackGroups()[index];
+         m_deformers[index].Update(m_gpu, commandBuffer, m_scene->Asset(group.assetId), group.State());
+     }
+-    m_accelStruct.Update(m_gpu, commandBuffer, *m_scene);
++    m_accelStruct.Update(m_gpu, commandBuffer, *m_scene, !m_diagnostics.canReuseStaticAs || debugChanged);
+ 
+     FrameConstants constants{};
+     constants.cameraPosition = frame.cameraPosition;
+@@ -338,16 +396,32 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+     constants.skyBottomColor = frame.skyBottomColor;
+     constants.shadeByBlas = frame.debug.shadeByBlas ? 1u : 0u;
+ 
+-    Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+-                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+-                      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+-    m_rayTracer.Render(m_gpu, commandBuffer, constants, m_accelStruct.Tlas(), m_accelStruct.GeometryTable(), m_output.view,
+-                       m_options.width, m_options.height);
++#ifdef ASP_FSR_VULKAN
++    if (m_upscaler)
++    {
++        const auto& color = m_upscaler->Color();
++        m_upscaler->PrepareInputs(commandBuffer, constants);
++        m_rayTracer.Render(m_gpu, commandBuffer, constants, m_accelStruct.Tlas(), m_accelStruct.GeometryTable(),
++                           color.view, color.width, color.height, m_upscaler->Depth().view);
++        if (m_frameQueries != VK_NULL_HANDLE)
++        {
++            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++        }
++        m_upscaler->Dispatch(commandBuffer, constants, m_output);
++    }
++    else
++#endif
++    {
++        Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
++                          VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++        m_rayTracer.Render(m_gpu, commandBuffer, constants, m_accelStruct.Tlas(), m_accelStruct.GeometryTable(),
++                           m_output.view, m_options.width, m_options.height);
++    }
+     CaptureFrameDiagnostics();
+     if (completed)
+     {
+-        completed->blasMs = m_diagnostics.blasBuild.latest;
+-        completed->mlasTlasMs = m_diagnostics.mlasTlasBuild.latest;
++        completed->accelerationStructures = m_accelStruct.LastAsTimes();
+         completed->traceMs = m_diagnostics.traceRays.latest;
+     }
+ 
+@@ -358,13 +432,14 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+     else
+     {
+         Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+-                          VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                          upscaling ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
++                          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+     }
+ 
+     if (m_frameQueries != VK_NULL_HANDLE)
+     {
+-        vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++        vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + endQuery);
+     }
+     if (m_present)
+     {
+@@ -434,8 +509,10 @@ OutputImage VulkanBackend::ReadOutput()
+     const uint64_t size = static_cast<uint64_t>(m_options.width) * m_options.height * 4;
+     Buffer readback = m_gpu.CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryKind::Readback, "PngReadback");
+     VkCommandBuffer commandBuffer = m_gpu.Begin();
++    const VkPipelineStageFlags2 outputStage = m_options.fsrLoader.empty() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
++                                                                         : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+     Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                      outputStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+     VkBufferImageCopy copy{};
+     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+@@ -444,7 +521,7 @@ OutputImage VulkanBackend::ReadOutput()
+                            &copy);
+     Gpu::ImageBarrier(commandBuffer, m_output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+-                      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++                      outputStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+     m_gpu.EndAndSubmit();
+     m_gpu.WaitForGpu();
+ 
+diff --git a/src/backends/vulkan/core/gpu.cpp b/src/backends/vulkan/core/gpu.cpp
+index 0e2a3e4..3f2f9be 100644
+--- a/src/backends/vulkan/core/gpu.cpp
++++ b/src/backends/vulkan/core/gpu.cpp
+@@ -70,7 +70,7 @@ bool HasExtension(const std::vector<VkExtensionProperties>& extensions, const ch
+     return false;
+ }
+ 
+-std::vector<const char*> RequiredDeviceExtensions(bool enablePresentation, bool enableMlas = false)
++std::vector<const char*> RequiredDeviceExtensions(bool enablePresentation, bool enableMlas, bool enableFsr)
+ {
+     std::vector<const char*> extensions{
+         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+@@ -86,6 +86,11 @@ std::vector<const char*> RequiredDeviceExtensions(bool enablePresentation, bool
+     {
+         extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+     }
++    if (enableFsr)
++    {
++        extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++        extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
++    }
+     return extensions;
+ }
+ 
+@@ -93,6 +98,10 @@ std::vector<const char*> RequiredDeviceExtensions(bool enablePresentation, bool
+ // when the extension is present, since chaining an unsupported extension's struct is invalid.
+ struct DeviceFeatures
+ {
++    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
++    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+     VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX mlas{
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX};
+     VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+@@ -102,16 +111,20 @@ struct DeviceFeatures
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+     VkPhysicalDeviceVulkan13Features vulkan13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+     VkPhysicalDeviceVulkan12Features vulkan12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
++    VkPhysicalDeviceVulkan11Features vulkan11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+     VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+ 
+-    explicit DeviceFeatures(bool includeMlas)
++    DeviceFeatures(bool includeMlas, bool includeFsr)
+     {
+-        rayQuery.pNext = includeMlas ? &mlas : nullptr;
++        matrix.pNext = &derivatives;
++        mlas.pNext = includeFsr ? &matrix : nullptr;
++        rayQuery.pNext = includeMlas ? static_cast<void*>(&mlas) : mlas.pNext;
+         rayTracing.pNext = &rayQuery;
+         accelStruct.pNext = &rayTracing;
+         vulkan13.pNext = &accelStruct;
+         vulkan12.pNext = &vulkan13;
+-        features2.pNext = &vulkan12;
++        vulkan11.pNext = &vulkan12;
++        features2.pNext = includeFsr ? static_cast<void*>(&vulkan11) : &vulkan12;
+     }
+ 
+     // The chain points into this object, so it must not be copied or moved.
+@@ -121,7 +134,7 @@ struct DeviceFeatures
+ 
+ // Calls visit(featureBit, name) for every feature the renderer requires.
+ template <typename Visitor>
+-void ForEachRequiredFeature(DeviceFeatures& features, Visitor&& visit)
++void ForEachRequiredFeature(DeviceFeatures& features, bool enableFsr, Visitor&& visit)
+ {
+ #define ASP_VISIT_FEATURE(member, feature) visit(features.member.feature, #feature)
+     ASP_VISIT_FEATURE(vulkan12, bufferDeviceAddress);
+@@ -139,6 +152,16 @@ void ForEachRequiredFeature(DeviceFeatures& features, Visitor&& visit)
+     ASP_VISIT_FEATURE(accelStruct, accelerationStructure);
+     ASP_VISIT_FEATURE(rayTracing, rayTracingPipeline);
+     ASP_VISIT_FEATURE(rayQuery, rayQuery);
++    if (enableFsr)
++    {
++        ASP_VISIT_FEATURE(vulkan11, storageBuffer16BitAccess);
++        ASP_VISIT_FEATURE(vulkan12, shaderFloat16);
++        ASP_VISIT_FEATURE(vulkan12, shaderInt8);
++        ASP_VISIT_FEATURE(features2.features, shaderInt16);
++        ASP_VISIT_FEATURE(features2.features, shaderStorageImageWriteWithoutFormat);
++        ASP_VISIT_FEATURE(matrix, cooperativeMatrix);
++        ASP_VISIT_FEATURE(derivatives, computeDerivativeGroupQuads);
++    }
+ #undef ASP_VISIT_FEATURE
+ }
+ 
+@@ -259,8 +282,9 @@ void AccelerationStructure::Reset()
+     storage.Reset();
+ }
+ 
+-void Gpu::Create(bool enableValidation, bool enablePresentation)
++void Gpu::Create(bool enableValidation, bool enablePresentation, bool enableFsr)
+ {
++    m_fsrEnabled = enableFsr;
+     VK_CHECK(volkInitialize());
+     CreateInstance(enableValidation, enablePresentation);
+     PickPhysicalDevice(enablePresentation);
+@@ -371,7 +395,7 @@ void Gpu::PickPhysicalDevice(bool enablePresentation)
+     std::vector<VkPhysicalDevice> devices(count);
+     VK_CHECK(vkEnumeratePhysicalDevices(m_instance, &count, devices.data()));
+ 
+-    const std::vector<const char*> required = RequiredDeviceExtensions(enablePresentation);
++    const std::vector<const char*> required = RequiredDeviceExtensions(enablePresentation, false, m_fsrEnabled);
+     int bestScore = -1;
+     for (VkPhysicalDevice device : devices)
+     {
+@@ -417,10 +441,10 @@ void Gpu::PickPhysicalDevice(bool enablePresentation)
+         // Query required features and MLAS support in the Vulkan driver
+         const bool hasMlasExtension =
+             HasExtension(extensions, VK_AMDX_MULTI_LEVEL_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+-        DeviceFeatures supported(hasMlasExtension);
++        DeviceFeatures supported(hasMlasExtension, m_fsrEnabled);
+         vkGetPhysicalDeviceFeatures2(device, &supported.features2);
+         const char* missingFeature = nullptr;
+-        ForEachRequiredFeature(supported, [&](VkBool32 value, const char* name) {
++        ForEachRequiredFeature(supported, m_fsrEnabled, [&](VkBool32 value, const char* name) {
+             if (!value && missingFeature == nullptr)
+             {
+                 missingFeature = name;
+@@ -444,6 +468,7 @@ void Gpu::PickPhysicalDevice(bool enablePresentation)
+             m_physicalDevice = device;
+             m_queueFamily = static_cast<uint32_t>(family);
+             m_mlasEnabled = supportsMlas;
++            m_memoryBudgetEnabled = HasExtension(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+         }
+     }
+ 
+@@ -455,20 +480,23 @@ void Gpu::PickPhysicalDevice(bool enablePresentation)
+     m_rayTracingProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+     m_accelerationStructureProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+     m_accelerationStructureProperties.pNext = &m_rayTracingProperties;
++    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++    m_rayTracingProperties.pNext = &driver;
+     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+     properties.pNext = &m_accelerationStructureProperties;
+     vkGetPhysicalDeviceProperties2(m_physicalDevice, &properties);
+     m_accelerationStructureProperties.pNext = nullptr;
+     m_rayTracingProperties.pNext = nullptr;
+     m_adapterName = properties.properties.deviceName;
++    m_driverInfo = driver.driverInfo;
+     m_timestampPeriod = properties.properties.limits.timestampPeriod;
+ }
+ 
+ void Gpu::CreateDevice(bool enablePresentation)
+ {
+     // PickPhysicalDevice already verified the required features and determined MLAS support.
+-    DeviceFeatures enabled(m_mlasEnabled);
+-    ForEachRequiredFeature(enabled, [](VkBool32& value, const char*) { value = VK_TRUE; });
++    DeviceFeatures enabled(m_mlasEnabled, m_fsrEnabled);
++    ForEachRequiredFeature(enabled, m_fsrEnabled, [](VkBool32& value, const char*) { value = VK_TRUE; });
+     enabled.mlas.multiLevelAccelerationStructure = m_mlasEnabled ? VK_TRUE : VK_FALSE;
+ 
+     const float priority = 1.0f;
+@@ -477,7 +505,11 @@ void Gpu::CreateDevice(bool enablePresentation)
+     queueInfo.queueCount = 1;
+     queueInfo.pQueuePriorities = &priority;
+ 
+-    const std::vector<const char*> extensions = RequiredDeviceExtensions(enablePresentation, m_mlasEnabled);
++    std::vector<const char*> extensions = RequiredDeviceExtensions(enablePresentation, m_mlasEnabled, m_fsrEnabled);
++    if (m_memoryBudgetEnabled)
++    {
++        extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
++    }
+     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled.features2};
+     info.queueCreateInfoCount = 1;
+     info.pQueueCreateInfos = &queueInfo;
+diff --git a/src/backends/vulkan/core/gpu.h b/src/backends/vulkan/core/gpu.h
+index 7f3e79a..fbefeb3 100644
+--- a/src/backends/vulkan/core/gpu.h
++++ b/src/backends/vulkan/core/gpu.h
+@@ -129,7 +129,7 @@ public:
+     }
+     static constexpr uint32_t kFrameCount = 2;
+ 
+-    void Create(bool enableValidation, bool enablePresentation);
++    void Create(bool enableValidation, bool enablePresentation, bool enableFsr = false);
+     void Destroy();
+ 
+     VkInstance Instance() const { return m_instance; }
+@@ -139,7 +139,9 @@ public:
+     uint32_t QueueFamily() const { return m_queueFamily; }
+     VmaAllocator Allocator() const { return m_allocator; }
+     const std::string& AdapterName() const { return m_adapterName; }
++    const std::string& DriverInfo() const { return m_driverInfo; }
+     bool MlasEnabled() const { return m_mlasEnabled; }
++    bool MemoryBudgetEnabled() const { return m_memoryBudgetEnabled; }
+     double TimestampPeriodNs() const { return m_timestampPeriod; }
+     const VkPhysicalDeviceAccelerationStructurePropertiesKHR& AccelerationStructureProperties() const
+     {
+@@ -211,10 +213,13 @@ private:
+     VkPhysicalDevice m_physicalDevice = VK_NULL_HANDLE;
+     VkDevice m_device = VK_NULL_HANDLE;
+     bool m_mlasEnabled = false;
++    bool m_memoryBudgetEnabled = false;
++    bool m_fsrEnabled = false;
+     VkQueue m_queue = VK_NULL_HANDLE;
+     uint32_t m_queueFamily = 0;
+     VmaAllocator m_allocator = nullptr;
+     std::string m_adapterName;
++    std::string m_driverInfo;
+     double m_timestampPeriod = 1.0;
+     VkPhysicalDeviceAccelerationStructurePropertiesKHR m_accelerationStructureProperties{};
+     VkPhysicalDeviceRayTracingPipelinePropertiesKHR m_rayTracingProperties{};
+diff --git a/src/backends/vulkan/render/accel_struct.cpp b/src/backends/vulkan/render/accel_struct.cpp
+index 12d5285..97491a4 100644
+--- a/src/backends/vulkan/render/accel_struct.cpp
++++ b/src/backends/vulkan/render/accel_struct.cpp
+@@ -89,8 +89,8 @@ void AccelStructs::Reset()
+     m_frameCounter = 0;
+     m_uploadRing = 0;
+     m_timestampFrame = 0;
+-    m_blasBuildMs = 0.0f;
+-    m_tlasBuildMs = 0.0f;
++    m_lastAsTimes = {};
++    m_initialAsTimes.reset();
+     m_blasBuildAverage = {};
+     m_tlasBuildAverage = {};
+     m_totalBuildAverage = {};
+@@ -148,6 +148,8 @@ void AccelStructs::Create(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene&
+     }
+ 
+     BeginTimers(gpu, commandBuffer);
++    m_buildRecorded[m_timestampFrame % Gpu::kFrameCount] = true;
++    m_blasRebuilt[m_timestampFrame % Gpu::kFrameCount] = true;
+     WriteTimestamp(commandBuffer, 0);
+     for (Blas& blas : m_blases)
+     {
+@@ -189,8 +191,9 @@ void AccelStructs::Create(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene&
+     }
+     WriteTimestamp(commandBuffer, 2);
+     BuildMlases(gpu, commandBuffer, scene);
+-    BuildTlas(gpu, commandBuffer, scene);
+     WriteTimestamp(commandBuffer, 3);
++    BuildTlas(gpu, commandBuffer, scene);
++    WriteTimestamp(commandBuffer, 4);
+     ++m_timestampFrame;
+ }
+ 
+@@ -211,15 +214,16 @@ void AccelStructs::ApplyPlan(const AccelStructPlan& plan)
+     RebuildDebugMembership();
+ }
+ 
+-void AccelStructs::SetDebugVisualization(const DebugSelection& selection)
++bool AccelStructs::SetDebugVisualization(const DebugSelection& selection)
+ {
+     if (m_debug.mode == selection.mode && m_debug.index == selection.index)
+     {
+-        return;
++        return false;
+     }
+     m_debug.mode = selection.mode;
+     m_debug.index = selection.index;
+     RebuildDebugMembership();
++    return true;
+ }
+ 
+ void AccelStructs::RebuildDebugMembership()
+@@ -519,11 +523,19 @@ void AccelStructs::UploadGeometryTable()
+            m_geometryTable.size() * sizeof(GeometryInfo));
+ }
+ 
+-void AccelStructs::Update(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene)
++void AccelStructs::Update(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene, bool recordBuild)
+ {
+-    ++m_frameCounter;
+     m_uploadRing = gpu.FrameIndex();
+     BeginTimers(gpu, commandBuffer);
++    const uint32_t timingSlot = m_timestampFrame % Gpu::kFrameCount;
++    m_buildRecorded[timingSlot] = recordBuild;
++    if (!recordBuild)
++    {
++        ++m_timestampFrame;
++        return;
++    }
++    ++m_frameCounter;
++    m_blasRebuilt[timingSlot] = m_frameCounter % kFullRebuildInterval == 0;
+ 
+     // The previous frame's rays and builds may still be using the structures rebuilt below.
+     Gpu::Barrier(
+@@ -559,8 +571,9 @@ void AccelStructs::Update(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene&
+     }
+     WriteTimestamp(commandBuffer, 2);
+     BuildMlases(gpu, commandBuffer, scene);
+-    BuildTlas(gpu, commandBuffer, scene);
+     WriteTimestamp(commandBuffer, 3);
++    BuildTlas(gpu, commandBuffer, scene);
++    WriteTimestamp(commandBuffer, 4);
+     ++m_timestampFrame;
+ }
+ 
+@@ -576,22 +589,35 @@ void AccelStructs::BeginTimers(Gpu& gpu, VkCommandBuffer commandBuffer)
+ 
+     // The slot about to be reused was last written kFrameCount frames ago, which Gpu::Begin()
+     // has already waited for.
+-    const uint32_t base = (m_timestampFrame % Gpu::kFrameCount) * kTimestampsPerFrame;
++    const uint32_t timingSlot = m_timestampFrame % Gpu::kFrameCount;
++    const uint32_t base = timingSlot * kTimestampsPerFrame;
+     if (m_timestampFrame >= Gpu::kFrameCount)
+     {
++        const bool recorded = m_buildRecorded[timingSlot];
+         uint64_t timestamps[kTimestampsPerFrame]{};
+-        const VkResult result =
+-            vkGetQueryPoolResults(gpu.Device(), m_timestampPool, base, kTimestampsPerFrame, sizeof(timestamps),
+-                                  timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++        const VkResult result = recorded ? vkGetQueryPoolResults(gpu.Device(), m_timestampPool, base,
++                                                                 kTimestampsPerFrame, sizeof(timestamps), timestamps,
++                                                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT)
++                                         : VK_SUCCESS;
+         // VK_NOT_READY means this slot's results have not landed yet, which is benign and just
+         // costs one sample. Anything else is a real failure and should not be mistaken for it.
+         if (result == VK_SUCCESS)
+         {
+-            m_blasBuildMs = static_cast<float>((timestamps[1] - timestamps[0]) * m_timestampPeriodNs * 1e-6);
+-            m_tlasBuildMs = static_cast<float>((timestamps[3] - timestamps[2]) * m_timestampPeriodNs * 1e-6);
+-            m_blasBuildAverage.Add(m_blasBuildMs);
+-            m_tlasBuildAverage.Add(m_tlasBuildMs);
+-            m_totalBuildAverage.Add(m_blasBuildMs + m_tlasBuildMs);
++            const uint32_t completedBuild = m_timestampFrame - Gpu::kFrameCount;
++            const double msPerTick = m_timestampPeriodNs * 1e-6;
++            m_lastAsTimes = {(timestamps[1] - timestamps[0]) * msPerTick,
++                             m_mlases.empty() ? 0.0 : (timestamps[3] - timestamps[2]) * msPerTick,
++                             (timestamps[4] - timestamps[m_mlases.empty() ? 2 : 3]) * msPerTick,
++                             recorded, recorded && m_blasRebuilt[timingSlot]};
++            if (completedBuild == 0)
++            {
++                m_initialAsTimes = m_lastAsTimes;
++            }
++            const auto blas = static_cast<float>(m_lastAsTimes.blasMs);
++            const auto upperLevels = static_cast<float>(m_lastAsTimes.mdlasMs + m_lastAsTimes.tlasMs);
++            m_blasBuildAverage.Add(blas);
++            m_tlasBuildAverage.Add(upperLevels);
++            m_totalBuildAverage.Add(blas + upperLevels);
+         }
+         else if (result != VK_NOT_READY)
+         {
+diff --git a/src/backends/vulkan/render/accel_struct.h b/src/backends/vulkan/render/accel_struct.h
+index ebe5446..8497d22 100644
+--- a/src/backends/vulkan/render/accel_struct.h
++++ b/src/backends/vulkan/render/accel_struct.h
+@@ -45,8 +45,8 @@ public:
+ 
+     void Create(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene, const std::vector<AssetGpu>& assetGpus,
+                 const std::vector<Deformer>& deformers, const AccelStructPlan& plan);
+-    void Update(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene);
+-    void SetDebugVisualization(const DebugSelection& selection);
++    void Update(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene, bool recordBuild);
++    bool SetDebugVisualization(const DebugSelection& selection);
+     // Debug aid: build each MLAS on its own with a barrier after it, instead of batching each level.
+     void SetMlasFullBarriers(bool enable) { m_mlasFullBarriers = enable; }
+ 
+@@ -65,8 +65,8 @@ public:
+ 
+     static constexpr uint32_t kTimingHistorySize = 64;
+     using Timing = RollingAverage<kTimingHistorySize>;
+-    float BlasBuildMilliseconds() const { return m_blasBuildMs; }
+-    float MlasTlasBuildMilliseconds() const { return m_tlasBuildMs; }
++    const AccelerationStructurePassTimes& LastAsTimes() const { return m_lastAsTimes; }
++    const std::optional<AccelerationStructurePassTimes>& InitialAsTimes() const { return m_initialAsTimes; }
+     const Timing& BlasBuildTiming() const { return m_blasBuildAverage; }
+     const Timing& MlasTlasBuildTiming() const { return m_tlasBuildAverage; }
+     const Timing& TotalBuildTiming() const { return m_totalBuildAverage; }
+@@ -110,7 +110,7 @@ private:
+     const GpuPrimitive& Primitive(const BlasGeometry& geometry) const;
+     const Deformer& GeometryDeformer(const BlasGeometry& geometry) const;
+ 
+-    static constexpr uint32_t kTimestampsPerFrame = 4; // blas begin/end, mlas/tlas begin/end
++    static constexpr uint32_t kTimestampsPerFrame = 5; // BLAS begin/end, MDLAS begin/end, TLAS end
+     void BeginTimers(Gpu& gpu, VkCommandBuffer commandBuffer);
+     void WriteTimestamp(VkCommandBuffer commandBuffer, uint32_t index) const;
+ 
+@@ -138,8 +138,10 @@ private:
+     VkQueryPool m_timestampPool = VK_NULL_HANDLE;
+     double m_timestampPeriodNs = 1.0;
+     uint32_t m_timestampFrame = 0;
+-    float m_blasBuildMs = 0.0f;
+-    float m_tlasBuildMs = 0.0f;
++    bool m_buildRecorded[Gpu::kFrameCount]{};
++    bool m_blasRebuilt[Gpu::kFrameCount]{};
++    AccelerationStructurePassTimes m_lastAsTimes;
++    std::optional<AccelerationStructurePassTimes> m_initialAsTimes;
+     Timing m_blasBuildAverage;
+     Timing m_tlasBuildAverage;
+     Timing m_totalBuildAverage;
+diff --git a/src/backends/vulkan/render/fsr_upscaler.cpp b/src/backends/vulkan/render/fsr_upscaler.cpp
+new file mode 100644
+index 0000000..0aa5f59
+--- /dev/null
++++ b/src/backends/vulkan/render/fsr_upscaler.cpp
+@@ -0,0 +1,193 @@
++#include "backends/vulkan/render/fsr_upscaler.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <filesystem>
++#include <limits>
++#include <string_view>
++
++namespace vulkan
++{
++namespace
++{
++constexpr float kNearPlane = 0.1f;
++constexpr VkImageUsageFlags kInputUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++
++void CheckFsr(ffxReturnCode_t code, const char* operation)
++{
++    if (code != FFX_API_RETURN_OK)
++    {
++        Fatal("FSR 4.1.2 %s failed with code %u.", operation, static_cast<unsigned>(code));
++    }
++}
++
++FfxApiResource Resource(const Image& image, VkImageUsageFlags usage, uint32_t state)
++{
++    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    imageInfo.imageType = VK_IMAGE_TYPE_2D;
++    imageInfo.format = image.format;
++    imageInfo.extent = {image.width, image.height, 1};
++    imageInfo.mipLevels = 1;
++    imageInfo.arrayLayers = 1;
++    imageInfo.usage = usage;
++    return ffxApiGetResourceVK(reinterpret_cast<void*>(image.image),
++                               ffxApiGetImageResourceDescriptionVK(image.image, imageInfo, 0), state);
++}
++} // namespace
++
++FsrUpscaler::~FsrUpscaler()
++{
++    if (m_context)
++    {
++        m_destroy(&m_context, nullptr);
++    }
++    if (m_library)
++    {
++        FreeLibrary(m_library);
++    }
++}
++
++void FsrUpscaler::Create(Gpu& gpu, const std::wstring& loaderPath, uint32_t width, uint32_t height)
++{
++    const auto path = std::filesystem::absolute(loaderPath);
++    m_library = LoadLibraryExW(path.c_str(), nullptr,
++                              LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    if (!m_library)
++    {
++        Fatal("Could not load the Vulkan FSR loader (Windows error %lu).", GetLastError());
++    }
++    const auto create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(m_library, "ffxCreateContext"));
++    m_destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(m_library, "ffxDestroyContext"));
++    m_dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(m_library, "ffxDispatch"));
++    m_query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(m_library, "ffxQuery"));
++    if (!create || !m_destroy || !m_dispatch || !m_query)
++    {
++        Fatal("The specified DLL does not export the Vulkan FSR API.");
++    }
++
++    const uint32_t renderWidth = std::max(1u, static_cast<uint32_t>(uint64_t{width} * 2 / 3));
++    const uint32_t renderHeight = std::max(1u, static_cast<uint32_t>(uint64_t{height} * 2 / 3));
++    VkDeviceContext device{gpu.Device(), gpu.PhysicalDevice(), vkGetDeviceProcAddr};
++    uint64_t count = 0;
++    ffxQueryDescGetVersions versions{{FFX_API_QUERY_DESC_TYPE_GET_VERSIONS},
++                                    FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &device, &count};
++    CheckFsr(m_query(nullptr, &versions.header), "query provider count");
++    std::vector<uint64_t> ids(count);
++    std::vector<const char*> names(count);
++    versions.versionIds = ids.data();
++    versions.versionNames = names.data();
++    CheckFsr(m_query(nullptr, &versions.header), "query providers");
++    uint64_t versionId = 0;
++    for (uint64_t i = 0; i < count; ++i)
++    {
++        if (names[i] && std::string_view(names[i]) == "4.1.2")
++        {
++            versionId = ids[i];
++            break;
++        }
++    }
++    if (!versionId)
++    {
++        Fatal("FSR Upscaling 4.1.2 is unavailable on the selected Vulkan device.");
++    }
++    ffxOverrideVersion version{{FFX_API_DESC_TYPE_OVERRIDE_VERSION}, versionId};
++    ffxCreateBackendVKDesc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, &version.header}, device};
++    constexpr uint32_t flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE |
++                               FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
++    ffxCreateContextDescUpscale context{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &backend.header}, flags,
++                                       {renderWidth, renderHeight}, {width, height}, nullptr};
++    CheckFsr(create(&m_context, &context.header, nullptr), "create context");
++    ffxQueryGetProviderVersion provider{{FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION}};
++    CheckFsr(m_query(&m_context, &provider.header), "identify active provider");
++    if (provider.versionId != versionId)
++    {
++        Fatal("The requested FSR Upscaling 4.1.2 provider was not selected.");
++    }
++    ffxQueryDescUpscaleGetJitterPhaseCount phase{{FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT},
++                                                renderWidth, width, &m_jitterPhaseCount};
++    CheckFsr(m_query(&m_context, &phase.header), "query jitter phase count");
++    if (m_jitterPhaseCount <= 0)
++    {
++        Fatal("The FSR provider returned an invalid jitter phase count.");
++    }
++
++    m_color = gpu.CreateImage2D(VK_FORMAT_R8G8B8A8_UNORM, renderWidth, renderHeight, kInputUsage, "FsrColor");
++    m_depth = gpu.CreateImage2D(VK_FORMAT_R32_SFLOAT, renderWidth, renderHeight, kInputUsage, "FsrDepth");
++    m_motion = gpu.CreateImage2D(VK_FORMAT_R16G16_SFLOAT, renderWidth, renderHeight,
++                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "StaticMotionVectors");
++
++    VkCommandBuffer cmd = gpu.Begin();
++    for (const Image* input : {&m_color, &m_depth})
++    {
++        Gpu::ImageBarrier(cmd, input->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                          VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    }
++    Gpu::ImageBarrier(cmd, m_motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                      VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_CLEAR_BIT,
++                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
++    const VkClearColorValue zero{};
++    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdClearColorImage(cmd, m_motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
++    Gpu::ImageBarrier(cmd, m_motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                      VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    gpu.EndAndSubmit();
++    fprintf(stderr, "FSR Upscaling 4.1.2: %ux%u -> %ux%u, Quality, static camera.\n",
++            renderWidth, renderHeight, width, height);
++}
++
++void FsrUpscaler::PrepareInputs(VkCommandBuffer cmd, FrameConstants& constants)
++{
++    ffxQueryDescUpscaleGetJitterOffset jitter{{FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET},
++                                              m_jitterIndex, m_jitterPhaseCount, &constants.jitterX, &constants.jitterY};
++    CheckFsr(m_query(&m_context, &jitter.header), "query jitter");
++    m_jitterIndex = (m_jitterIndex + 1) % m_jitterPhaseCount;
++    for (const Image* input : {&m_color, &m_depth})
++    {
++        Gpu::ImageBarrier(cmd, input->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
++                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++                          VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++    }
++}
++
++void FsrUpscaler::Dispatch(VkCommandBuffer cmd, const FrameConstants& constants, const Image& output)
++{
++    // Consecutive dispatches may read temporal history written by the previous frame on this queue.
++    Gpu::Barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    for (const Image* input : {&m_color, &m_depth})
++    {
++        Gpu::ImageBarrier(cmd, input->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                          VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    }
++    Gpu::ImageBarrier(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
++                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
++                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++    ffxDispatchDescUpscale dispatch{{FFX_API_DISPATCH_DESC_TYPE_UPSCALE}};
++    dispatch.commandList = cmd;
++    dispatch.color = Resource(m_color, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
++    dispatch.depth = Resource(m_depth, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
++    dispatch.motionVectors = Resource(m_motion, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
++    dispatch.output = Resource(output, VK_IMAGE_USAGE_STORAGE_BIT, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++    dispatch.jitterOffset = {constants.jitterX, constants.jitterY};
++    dispatch.motionVectorScale = {1.f, 1.f};
++    dispatch.renderSize = {m_color.width, m_color.height};
++    dispatch.upscaleSize = {output.width, output.height};
++    dispatch.frameTimeDelta = 1000.f / 60.f;
++    dispatch.preExposure = 1.0f;
++    dispatch.reset = m_reset;
++    dispatch.cameraNear = kNearPlane;
++    dispatch.cameraFar = std::numeric_limits<float>::max();
++    dispatch.cameraFovAngleVertical = 2.f * std::atan(constants.tanHalfFovY);
++    dispatch.viewSpaceToMetersFactor = 1.f;
++    dispatch.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
++    CheckFsr(m_dispatch(&m_context, &dispatch.header), "dispatch");
++    m_reset = false;
++}
++} // namespace vulkan
+diff --git a/src/backends/vulkan/render/fsr_upscaler.h b/src/backends/vulkan/render/fsr_upscaler.h
+new file mode 100644
+index 0000000..3865e1f
+--- /dev/null
++++ b/src/backends/vulkan/render/fsr_upscaler.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include "backends/vulkan/core/gpu.h"
++#include "render/gpu_types.h"
++
++#include <api/include/vk/ffx_api_vk.h>
++#include <upscalers/include/ffx_upscale.h>
++
++namespace vulkan
++{
++class FsrUpscaler
++{
++public:
++    FsrUpscaler() = default;
++    FsrUpscaler(const FsrUpscaler&) = delete;
++    FsrUpscaler& operator=(const FsrUpscaler&) = delete;
++    ~FsrUpscaler();
++
++    void Create(Gpu& gpu, const std::wstring& loaderPath, uint32_t width, uint32_t height);
++    void PrepareInputs(VkCommandBuffer commandBuffer, FrameConstants& constants);
++    void Dispatch(VkCommandBuffer commandBuffer, const FrameConstants& constants, const Image& output);
++    const Image& Color() const { return m_color; }
++    const Image& Depth() const { return m_depth; }
++
++private:
++    HMODULE m_library = nullptr;
++    ffxContext m_context = nullptr;
++    PfnFfxDestroyContext m_destroy = nullptr;
++    PfnFfxDispatch m_dispatch = nullptr;
++    PfnFfxQuery m_query = nullptr;
++    Image m_color;
++    Image m_depth;
++    Image m_motion;
++    int32_t m_jitterPhaseCount = 0;
++    int32_t m_jitterIndex = 0;
++    bool m_reset = true;
++};
++} // namespace vulkan
+diff --git a/src/backends/vulkan/render/raytracer.cpp b/src/backends/vulkan/render/raytracer.cpp
+index 98ff94f..3db2830 100644
+--- a/src/backends/vulkan/render/raytracer.cpp
++++ b/src/backends/vulkan/render/raytracer.cpp
+@@ -34,9 +34,10 @@ constexpr VkShaderStageFlags kRayTracingStages =
+     VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+ } // namespace
+ 
+-void RayTracer::Create(Gpu& gpu)
++void RayTracer::Create(Gpu& gpu, bool writeDepth)
+ {
+     m_device = gpu.Device();
++    m_writeDepth = writeDepth;
+     m_timestampPeriodNs = gpu.TimestampPeriodNs();
+     CreateFrameSets(gpu);
+     CreatePipeline(gpu);
+@@ -79,16 +80,17 @@ void RayTracer::CreateFrameSets(Gpu& gpu)
+         {1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, kRayTracingStages, nullptr},
+         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, kRayTracingStages, nullptr},
+         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kRayTracingStages, nullptr},
++        {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+     };
+     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+-    layoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
++    layoutInfo.bindingCount = m_writeDepth ? 5u : 4u;
+     layoutInfo.pBindings = bindings;
+     VK_CHECK(vkCreateDescriptorSetLayout(m_device, &layoutInfo, nullptr, &m_frameLayout));
+ 
+     const VkDescriptorPoolSize poolSizes[]{
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, Gpu::kFrameCount},
+         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, Gpu::kFrameCount},
+-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, Gpu::kFrameCount},
++        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, Gpu::kFrameCount * (m_writeDepth ? 2u : 1u)},
+         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, Gpu::kFrameCount},
+     };
+     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+@@ -114,7 +116,7 @@ void RayTracer::CreateFrameSets(Gpu& gpu)
+ 
+ void RayTracer::CreatePipeline(Gpu& gpu)
+ {
+-    const VkShaderModule module = gpu.LoadShaderModule("raytracing.spv");
++    const VkShaderModule module = gpu.LoadShaderModule(m_writeDepth ? "raytracing_fsr.spv" : "raytracing.spv");
+ 
+     VkPipelineShaderStageCreateInfo stages[3]{};
+     const std::pair<VkShaderStageFlagBits, const char*> entryPoints[]{
+@@ -195,7 +197,7 @@ void RayTracer::CreateShaderTable(Gpu& gpu)
+ 
+ void RayTracer::Render(Gpu& gpu, VkCommandBuffer commandBuffer, const FrameConstants& constants,
+                        VkAccelerationStructureKHR tlas, const Buffer& geometryTable, VkImageView output, uint32_t width,
+-                       uint32_t height)
++                       uint32_t height, VkImageView depth)
+ {
+     // Indexed by the GPU frame slot, whose previous use Gpu::Begin() already waited for.
+     const uint32_t ring = gpu.FrameIndex();
+@@ -207,10 +209,12 @@ void RayTracer::Render(Gpu& gpu, VkCommandBuffer commandBuffer, const FrameConst
+     tlasInfo.accelerationStructureCount = 1;
+     tlasInfo.pAccelerationStructures = &tlas;
+     const VkDescriptorImageInfo outputInfo{VK_NULL_HANDLE, output, VK_IMAGE_LAYOUT_GENERAL};
++    const VkDescriptorImageInfo depthInfo{VK_NULL_HANDLE, depth, VK_IMAGE_LAYOUT_GENERAL};
+     const VkDescriptorBufferInfo geometryTableInfo{geometryTable.buffer, 0, VK_WHOLE_SIZE};
+ 
+-    VkWriteDescriptorSet writes[4]{};
+-    for (uint32_t binding = 0; binding < 4; ++binding)
++    VkWriteDescriptorSet writes[5]{};
++    const uint32_t writeCount = m_writeDepth ? 5u : 4u;
++    for (uint32_t binding = 0; binding < writeCount; ++binding)
+     {
+         writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+         writes[binding].dstSet = m_frameSets[ring];
+@@ -225,7 +229,9 @@ void RayTracer::Render(Gpu& gpu, VkCommandBuffer commandBuffer, const FrameConst
+     writes[2].pImageInfo = &outputInfo;
+     writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+     writes[3].pBufferInfo = &geometryTableInfo;
+-    vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(std::size(writes)), writes, 0, nullptr);
++    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    writes[4].pImageInfo = &depthInfo;
++    vkUpdateDescriptorSets(m_device, writeCount, writes, 0, nullptr);
+ 
+     const VkDescriptorSet sets[]{gpu.BindlessSet(), m_frameSets[ring]};
+     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_pipeline);
+diff --git a/src/backends/vulkan/render/raytracer.h b/src/backends/vulkan/render/raytracer.h
+index ce706f7..e1ffe70 100644
+--- a/src/backends/vulkan/render/raytracer.h
++++ b/src/backends/vulkan/render/raytracer.h
+@@ -37,11 +37,11 @@ public:
+     RayTracer& operator=(const RayTracer&) = delete;
+     ~RayTracer() { Destroy(); }
+ 
+-    void Create(Gpu& gpu);
++    void Create(Gpu& gpu, bool writeDepth = false);
+     void Destroy();
+     void Render(Gpu& gpu, VkCommandBuffer commandBuffer, const FrameConstants& constants,
+                 VkAccelerationStructureKHR tlas, const Buffer& geometryTable, VkImageView output, uint32_t width,
+-                uint32_t height);
++                uint32_t height, VkImageView depth = VK_NULL_HANDLE);
+ 
+     static constexpr uint32_t kTimingHistorySize = 64;
+     using Timing = RollingAverage<kTimingHistorySize>;
+@@ -56,6 +56,7 @@ private:
+     static constexpr uint32_t kTimestampsPerFrame = 2;
+ 
+     VkDevice m_device = VK_NULL_HANDLE;
++    bool m_writeDepth = false;
+     VkDescriptorSetLayout m_frameLayout = VK_NULL_HANDLE;
+     VkDescriptorPool m_framePool = VK_NULL_HANDLE;
+     VkDescriptorSet m_frameSets[Gpu::kFrameCount]{};
+diff --git a/src/main.cpp b/src/main.cpp
+index 9b64ec1..088a3b5 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -64,6 +64,22 @@ public:
+ private:
+     int m_savedStdout = -1;
+ };
++
++void PrintPlan(const Options& options)
++{
++    Scene scene(options.scenePath);
++    const auto plan = BuildAccelStructPlan(scene, options.deformMode, options.accelStructPlan);
++    size_t tlasDirectInstances = 0;
++    for (const auto& instance : plan.instances)
++    {
++        if (instance.accelStruct.kind == AccelStructRefKind::Blas)
++        {
++            ++tlasDirectInstances;
++        }
++    }
++    printf("{\"blas\":%zu,\"mdlas\":%zu,\"tlas_direct_instances\":%zu,\"tlas_mdlas_instances\":%zu}\n",
++           plan.blases.size(), plan.mlases.size(), tlasDirectInstances, plan.instances.size() - tlasDirectInstances);
++}
+ } // namespace
+ 
+ int main(int argc, char** argv)
+@@ -83,6 +99,12 @@ int main(int argc, char** argv)
+             CoUninitialize();
+             return 0;
+         }
++        if (options.planOnly)
++        {
++            PrintPlan(options);
++            CoUninitialize();
++            return 0;
++        }
+         const bool benchmark = options.benchmarkFrames != 0;
+         std::string benchmarkJson;
+         {
+diff --git a/src/options.cpp b/src/options.cpp
+index ac47cb6..0709d9e 100644
+--- a/src/options.cpp
++++ b/src/options.cpp
+@@ -26,6 +26,7 @@
+ #include "core/platform_win32.h"
+ 
+ #include <charconv>
++#include <cmath>
+ #include <cstdio>
+ #include <optional>
+ #include <sstream>
+@@ -117,7 +118,10 @@ std::string Options::Usage()
+            "\n"
+            "  --out <file.png>        Render headless to a PNG file and exit.\n"
+            "  --benchmark <n>         Run n measured frames headless and print average GPU times.\n"
++           "  --plan-only             Validate the CPU hierarchy and print structure counts without Vulkan.\n"
+            "  --warmup <n>            Benchmark warmup frames (default 2; zero allowed).\n"
++           "  --benchmark-step <s>    Animation time advanced per submitted benchmark frame (default 0).\n"
++           "  --fsr-loader <dll>      Use FSR 4.1.2 Quality for headless rendering at a fixed scene time.\n"
+            "  --width <n>             Render width  (default 1280).\n"
+            "  --height <n>            Render height (default 720).\n"
+            "  --time <seconds>        Animation time to evaluate (default 0).\n"
+@@ -126,12 +130,14 @@ std::string Options::Usage()
+            "                          from-leaves/from-root group by scene instance, at height n or root depth n.\n"
+            "  --mdlas-level <level>   from-leaves:<n> | from-root:<n>. Add an MDLAS scene-grouping level;\n"
+            "                          repeat at most twice.\n"
++           "  --mdlas-asset <path>    Wrap only selected glTF files at the requested levels; repeatable.\n"
+            "  --deform <mode>         auto | compute | transform (default auto).\n"
+            "  --max-bounces <n>       Reflection ray bounces (default 3, 0 disables reflections).\n"
+            "  --sun <x,y,z>           Direction the sunlight travels (default -0.45,-0.8,-0.4).\n"
+            "  --camera <ex,ey,ez,tx,ty,tz>  Explicit eye and target; default frames the scene bounds.\n"
+            "  --no-vsync              Disable vertical sync in the interactive path.\n"
+            "  --mdlas-full-barriers   Debug: build MDLASes one at a time with a full memory barrier after each.\n"
++           "  --reuse-static-as       Keep unchanged BLAS/TLAS for a static scene without deformation.\n"
+            "  --debug                 Enable the Vulkan validation layers.\n"
+            "  --help, -h              Print this message and exit.\n";
+ }
+@@ -172,6 +178,18 @@ Options Options::Parse(int argc, char** argv)
+         {
+             options.outputPath = Widen(requireValue(i, argument));
+         }
++        else if (argument == "--fsr-loader")
++        {
++            options.fsrLoader = Widen(requireValue(i, argument));
++        }
++        else if (argument == "--plan-only")
++        {
++            options.planOnly = true;
++        }
++        else if (argument == "--reuse-static-as")
++        {
++            options.reuseStaticAs = true;
++        }
+         else if (argument == "--benchmark")
+         {
+             options.benchmarkFrames = ParseUint(requireValue(i, argument), argument);
+@@ -184,6 +202,14 @@ Options Options::Parse(int argc, char** argv)
+         {
+             options.warmupFrames = ParseUint(requireValue(i, argument), argument);
+         }
++        else if (argument == "--benchmark-step")
++        {
++            options.benchmarkStep = ParseFloat(requireValue(i, argument), argument);
++            if (!std::isfinite(options.benchmarkStep) || options.benchmarkStep < 0.0f)
++            {
++                Fatal("--benchmark-step requires a finite nonnegative value.");
++            }
++        }
+         else if (argument == "--width")
+         {
+             options.width = ParseUint(requireValue(i, argument), argument);
+@@ -244,6 +270,10 @@ Options Options::Parse(int argc, char** argv)
+             }
+             options.accelStructPlan.mlasLevels.push_back(*sceneLevel);
+         }
++        else if (argument == "--mdlas-asset")
++        {
++            options.accelStructPlan.mlasAssets.emplace_back(requireValue(i, argument));
++        }
+         else if (argument == "--deform")
+         {
+             const std::string_view value = requireValue(i, argument);
+@@ -318,6 +348,20 @@ Options Options::Parse(int argc, char** argv)
+     {
+         Fatal("--benchmark and --out cannot be used together.");
+     }
++    if (options.planOnly && (options.benchmarkFrames != 0 || !options.outputPath.empty()))
++    {
++        Fatal("--plan-only cannot be used with --benchmark or --out.");
++    }
++    if (!options.fsrLoader.empty() &&
++        (options.planOnly || options.benchmarkStep != 0 ||
++         (options.outputPath.empty() && options.benchmarkFrames == 0)))
++    {
++        Fatal("--fsr-loader requires --out or --benchmark with a fixed scene and camera.");
++    }
++    if (!options.accelStructPlan.mlasAssets.empty() && options.accelStructPlan.mlasLevels.empty())
++    {
++        Fatal("--mdlas-asset requires at least one --mdlas-level.");
++    }
+     if (options.scenePath.empty())
+     {
+         Fatal("No glTF scene file given.\n\n%s", Usage().c_str());
+diff --git a/src/options.h b/src/options.h
+index 3756137..c3c53f7 100644
+--- a/src/options.h
++++ b/src/options.h
+@@ -68,6 +68,7 @@ struct AccelStructHighLevelPlan
+     AccelStructGrouping blasLevel;
+     // Each MLAS level groups by scene; the value selects the scene instances that level wraps.
+     std::vector<SceneLevel> mlasLevels;
++    std::vector<std::string> mlasAssets;
+ };
+ 
+ enum class AccelStructDebugMode : uint32_t
+@@ -89,12 +90,14 @@ struct Options
+ {
+     std::string scenePath;
+     std::wstring outputPath; // when set, render headless and exit
++    std::wstring fsrLoader;
+     uint32_t width = 1280;
+     uint32_t height = 720;
+     float time = 0.0f;
+     uint32_t frames = 1;
+     uint32_t benchmarkFrames = 0;
+     uint32_t warmupFrames = 2;
++    float benchmarkStep = 0.0f;
+ 
+     AccelStructHighLevelPlan accelStructPlan;
+     DeformMode deformMode = DeformMode::Auto;
+@@ -105,10 +108,12 @@ struct Options
+ 
+     // Set when --help or -h was given: usage has been printed and there is nothing to run.
+     bool helpRequested = false;
++    bool planOnly = false;
+ 
+     bool debugLayer = false;
+     bool vsync = true;
+     bool mlasFullBarriers = false;
++    bool reuseStaticAs = false;
+ 
+     // Throws std::runtime_error with a usage message on invalid input.
+     static Options Parse(int argc, char** argv);
+diff --git a/src/render/accel_struct_plan.cpp b/src/render/accel_struct_plan.cpp
+index 84d97d6..cf43f02 100644
+--- a/src/render/accel_struct_plan.cpp
++++ b/src/render/accel_struct_plan.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <filesystem>
+ #include <map>
+ #include <set>
+ #include <tuple>
+@@ -256,8 +257,13 @@ struct SceneMlasGrouping
+     // Instances anchored directly at each scene node, indexed by SceneNodeId.
+     const std::vector<std::vector<AccelStructInstancePlan>>& directInstances;
+     SceneLevel level;
++    const std::vector<bool>& selectedAssets;
+ 
+-    bool Selects(uint32_t index) const { return hierarchy.Selects(index, level); }
++    bool Selects(uint32_t index) const
++    {
++        return hierarchy.Selects(index, level) &&
++               (selectedAssets.empty() || selectedAssets[scene.SceneNodes()[index].assetId.value]);
++    }
+ 
+     // Appends a new MLAS holding `instances`, owned by `ownerId`, and returns a reference to it.
+     MlasPlanId AddMlas(std::vector<AccelStructInstancePlan> instances, SceneNodeId ownerId)
+@@ -301,7 +307,8 @@ std::vector<AccelStructInstancePlan> BuildSceneNodeContents(SceneMlasGrouping& g
+     return contents;
+ }
+ 
+-void ApplySceneMlasGrouping(AccelStructPlan& plan, const Scene& scene, SceneLevel level)
++void ApplySceneMlasGrouping(AccelStructPlan& plan, const Scene& scene, SceneLevel level,
++                           const std::vector<bool>& selectedAssets)
+ {
+     std::vector<std::vector<AccelStructInstancePlan>> directInstances(scene.SceneNodes().size());
+     for (const AccelStructInstancePlan& instance : plan.instances)
+@@ -309,7 +316,7 @@ void ApplySceneMlasGrouping(AccelStructPlan& plan, const Scene& scene, SceneLeve
+         directInstances[instance.sceneNode.value].push_back(instance);
+     }
+     const SceneNodeHierarchy hierarchy = BuildSceneNodeHierarchy(scene);
+-    SceneMlasGrouping context{plan, scene, hierarchy, directInstances, level};
++    SceneMlasGrouping context{plan, scene, hierarchy, directInstances, level, selectedAssets};
+     const auto selected = [&context](uint32_t index) { return context.Selects(index); };
+ 
+     std::vector<AccelStructInstancePlan> tlasInstances;
+@@ -626,10 +633,34 @@ AccelStructPlan BuildAccelStructPlan(const Scene& scene, DeformMode deformMode,
+                                ? BuildSceneGroupedPlan(scene, deformMode, blasLevel.sceneLevel)
+                                : BuildAssetGroupedPlan(scene, deformMode, blasLevel.target);
+ 
++    std::vector<bool> selectedAssets;
++    if (!highLevelPlan.mlasAssets.empty())
++    {
++        const auto& assets = scene.Assets();
++        selectedAssets.resize(assets.size());
++        for (const std::string& path : highLevelPlan.mlasAssets)
++        {
++            bool found = false;
++            for (size_t index = 0; index < assets.size(); ++index)
++            {
++                std::error_code error;
++                if (std::filesystem::equivalent(path, assets[index]->sourcePath, error))
++                {
++                    selectedAssets[index] = true;
++                    found = true;
++                }
++            }
++            if (!found)
++            {
++                Fatal("--mdlas-asset did not match a loaded asset: %s", path.c_str());
++            }
++        }
++    }
++
+     // Step 2: wrap the instances produced above in MLAS levels, in the order requested.
+     for (SceneLevel level : highLevelPlan.mlasLevels)
+     {
+-        ApplySceneMlasGrouping(plan, scene, level);
++        ApplySceneMlasGrouping(plan, scene, level, selectedAssets);
+     }
+     const std::vector<uint32_t> mlasDepths = ComputeMlasDepths(plan);
+     if (!mlasDepths.empty() && *std::max_element(mlasDepths.begin(), mlasDepths.end()) > kMaxMlasLevels)
+diff --git a/src/render/backend.h b/src/render/backend.h
+index ce642dd..2b20dfd 100644
+--- a/src/render/backend.h
++++ b/src/render/backend.h
+@@ -45,6 +45,8 @@ struct BackendOptions
+     bool vsync = true;
+     bool mlasFullBarriers = false;
+     bool measureFrameTime = false;
++    bool reuseStaticAs = false;
++    std::wstring fsrLoader;
+ };
+ 
+ // What the backend can actually do on the current device, so that callers test a capability
+@@ -52,6 +54,7 @@ struct BackendOptions
+ struct BackendCapabilities
+ {
+     std::string adapter;
++    std::string driverInfo;
+     uint32_t maxMlasLevels = 0;
+ };
+ 
+@@ -61,6 +64,21 @@ struct AccelStructSizes
+     uint64_t scratchBytes = 0;
+ };
+ 
++struct DeviceLocalMemory
++{
++    uint64_t usageBytes = 0;
++    uint64_t budgetBytes = 0;
++};
++
++struct AccelerationStructurePassTimes
++{
++    double blasMs = 0.0;
++    double mdlasMs = 0.0;
++    double tlasMs = 0.0;
++    bool buildRecorded = false;
++    bool blasRebuild = false;
++};
++
+ struct RenderDiagnostics
+ {
+     AccelStructPlan plan;
+@@ -71,6 +89,7 @@ struct RenderDiagnostics
+     uint32_t geometryCount = 0;
+     uint32_t deformedPrimitiveCount = 0;
+     uint32_t deformedVertexCount = 0;
++    bool canReuseStaticAs = false;
+     TimingSnapshot blasBuild;
+     TimingSnapshot mlasTlasBuild;
+     TimingSnapshot totalBuild;
+@@ -114,9 +133,9 @@ struct CompletedFrameTimings
+ {
+     uint64_t frameId = 0;
+     double frameMs = 0.0;
+-    double blasMs = 0.0;
+-    double mlasTlasMs = 0.0;
++    AccelerationStructurePassTimes accelerationStructures;
+     double traceMs = 0.0;
++    std::optional<double> fsrMs;
+ };
+ 
+ struct OutputImage
+@@ -133,6 +152,8 @@ public:
+     virtual ~IRenderBackend() = default;
+     virtual const BackendCapabilities& Capabilities() const = 0;
+     virtual const RenderDiagnostics& Diagnostics() const = 0;
++    virtual std::optional<DeviceLocalMemory> LocalMemory() const = 0;
++    virtual std::optional<AccelerationStructurePassTimes> InitialAsTimes() const = 0;
+     // The scene and its loader-owned objects must outlive the backend.
+     virtual void SetScene(const Scene& scene, DeformMode deformMode, const AccelStructPlan& plan) = 0;
+     virtual void RebuildAccelStructs(const AccelStructPlan& plan) = 0;
+diff --git a/src/render/gpu_types.h b/src/render/gpu_types.h
+index 529ff24..7e7de72 100644
+--- a/src/render/gpu_types.h
++++ b/src/render/gpu_types.h
+@@ -37,9 +37,9 @@ struct FrameConstants
+     float3 cameraUp;
+     uint32_t maxBounces = 1;
+     float3 sunDirection;
+-    uint32_t outputIndex = 0;
++    float jitterX = 0.0f;
+     float3 sunColor;
+-    uint32_t geometryTableIndex = 0;
++    float jitterY = 0.0f;
+     float3 skyTopColor;
+     float ambientIntensity = 0.05f;
+     float3 skyBottomColor;

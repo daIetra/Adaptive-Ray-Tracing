@@ -13,5 +13,9 @@ CMakeCache.txt
 *.dll
 *.lib
 *.log
+*.spv
+*.dxil
+__pycache__/
+*.py[cod]
 .env
 .env.local

@@ -1,0 +1,3329 @@
+diff --git a/Kits/Cauldron2/framework/core/components/cameracomponent.cpp b/Kits/Cauldron2/framework/core/components/cameracomponent.cpp
+index d3a99aa..3c6fc02 100644
+--- a/Kits/Cauldron2/framework/core/components/cameracomponent.cpp
++++ b/Kits/Cauldron2/framework/core/components/cameracomponent.cpp
+@@ -234,10 +234,12 @@ namespace cauldron
+ 
+     void CameraComponent::Update(double deltaTime)
+     {
++        const bool benchmarkMotion = GetConfig()->EnableBenchmark && GetConfig()->BenchmarkCameraMotion;
+         if (m_SkipUpdate)
+         {
+             m_SkipUpdate = false;
+-            return;
++            if (!benchmarkMotion)
++                return;
+         }
+         // Always update temporal information
+         m_PrevViewMatrix = m_ViewMatrix;
+@@ -250,6 +252,24 @@ namespace cauldron
+         // If this camera is the currently active camera for the scene, check for input
+         if (GetScene()->GetCurrentCamera() == this)
+         {
++            if (benchmarkMotion)
++            {
++                m_AnimationAccumTime += static_cast<float>(deltaTime);
++                const double fixedDelta = GetConfig()->BenchmarkFixedDelta;
++                const float time = fixedDelta > 0.0
++                    ? static_cast<float>(GetFramework()->GetBenchmarkSimulationFrame() * fixedDelta)
++                    : m_AnimationAccumTime;
++                const Vec4 eye(8.f + 1.8f * std::sin(time * 0.41f), 5.f + 0.45f * std::sin(time * 0.31f),
++                               26.f - 18.f * std::sin(time * 0.19f), 1.f);
++                const Vec4 direction(0.35f * std::sin(time * 0.49f), -0.17f, -1.0f, 0.f);
++                if (s_pSetJitterCallback)
++                    s_pSetJitterCallback(m_jitterValues);
++                else
++                    m_jitterValues = Vec2(0.f, 0.f);
++                LookAt(eye, eye + direction);
++                UpdateMatrices();
++                return;
++            }
+             // We will scale camera displacement according to the size of the scene
+             const BoundingBox& boundingBox = GetScene()->GetBoundingBox();
+             float sceneSize = length(boundingBox.GetMax().getXYZ() - boundingBox.GetMin().getXYZ());
+diff --git a/Kits/Cauldron2/framework/core/components/meshcomponent.cpp b/Kits/Cauldron2/framework/core/components/meshcomponent.cpp
+index 0319b68..4e15de2 100644
+--- a/Kits/Cauldron2/framework/core/components/meshcomponent.cpp
++++ b/Kits/Cauldron2/framework/core/components/meshcomponent.cpp
+@@ -80,7 +80,7 @@ namespace cauldron
+         {
+             // Animated BLASes are handled in the RayTracing Render Module
+             if (!GetData().pMesh->HasAnimatedBlas())
+-                GetScene()->GetASManager()->PushInstance(GetData().pMesh, GetOwner()->GetTransform());
++                GetScene()->GetASManager()->PushInstance(GetData().pMesh, GetOwner()->GetTransform(), nullptr, GetOwner()->GetParent(), GetOwner());
+         }
+     }
+ 
+diff --git a/Kits/Cauldron2/framework/core/entity.h b/Kits/Cauldron2/framework/core/entity.h
+index 93f885d..fc311dc 100644
+--- a/Kits/Cauldron2/framework/core/entity.h
++++ b/Kits/Cauldron2/framework/core/entity.h
+@@ -72,6 +72,11 @@ namespace cauldron
+         Mat4& GetTransform() { return m_RootTransform; }
+         const Mat4& GetTransform() const { return m_RootTransform; }
+ 
++#if defined(_VK)
++        const Mat4& GetRtLocalTransform() const { return m_RtLocalTransform; }
++        void SetRtLocalTransform(const Mat4& transform) { m_RtLocalTransform = transform; }
++#endif
++
+         /**
+          * @brief   Gets the entity's previous transform.
+          */
+@@ -154,6 +159,9 @@ namespace cauldron
+         Entity*         m_pParent;
+ 
+         Mat4            m_RootTransform;
++#if defined(_VK)
++        Mat4            m_RtLocalTransform = Mat4::identity();
++#endif
+         Mat4            m_RootPrevTransform;
+ 
+         std::wstring    m_Name;
+diff --git a/Kits/Cauldron2/framework/core/framework.cpp b/Kits/Cauldron2/framework/core/framework.cpp
+index 7d20bea..e82e374 100644
+--- a/Kits/Cauldron2/framework/core/framework.cpp
++++ b/Kits/Cauldron2/framework/core/framework.cpp
+@@ -455,7 +455,12 @@ namespace cauldron
+ #pragma warning(disable:4996) // Avoid deprecation warning on std::localtime
+             auto now = std::chrono::system_clock::now();
+             auto in_time_t = std::chrono::system_clock::to_time_t(now);
+-            fileName << '_' << std::put_time(std::localtime(&in_time_t), L"%Y-%m-%d-%H-%M-%S") << L".jpg";
++            fileName << '_' << std::put_time(std::localtime(&in_time_t), L"%Y-%m-%d-%H-%M-%S");
++#if defined(_VK)
++            fileName << (m_Config.BenchmarkRawTimings ? L".png" : L".jpg");
++#else
++            fileName << L".jpg";
++#endif
+             outputPath.append(fileName.str());
+ #pragma warning(pop)
+ 
+@@ -610,6 +615,14 @@ namespace cauldron
+                 outputData["RenderResolution"] = json::array({m_BenchmarkResolutionInfo.RenderWidth, m_BenchmarkResolutionInfo.RenderHeight});
+                 outputData["Runtime"] = runtime;
+                 outputData["AvgFPS"] = (double)m_PerfFrameCount / runtime;
++                if (!m_BenchmarkRawFrames.empty())
++                {
++                    double wallMs = 0.0;
++                    for (const auto& frame : m_BenchmarkRawFrames)
++                        wallMs += frame["wall_ms"].get<double>();
++                    outputData["AvgFPS"] = 1000.0 * m_BenchmarkRawFrames.size() / wallMs;
++                    outputData["FrameTimings"] = std::move(m_BenchmarkRawFrames);
++                }
+ 
+                 auto buildLabelJson = [GetMs, this](const PerfStats& ps) -> json {
+                     return json::object({
+@@ -856,6 +869,10 @@ namespace cauldron
+         m_Config.OverrideSceneSamplers = configData.value("OverrideSceneSamplers", m_Config.OverrideSceneSamplers);
+         m_Config.TakeScreenshot        = configData.value("Screenshot", m_Config.TakeScreenshot);
+         m_Config.BuildRayTracingAccelerationStructure = configData.value("BuildRayTracingAccelerationStructure", m_Config.BuildRayTracingAccelerationStructure);
++        m_Config.RayTracingLayout = configData.value("RayTracingLayout", m_Config.RayTracingLayout);
++        m_Config.BenchmarkRawTimings = configData.value("BenchmarkRawTimings", m_Config.BenchmarkRawTimings);
++        m_Config.BenchmarkCameraMotion = configData.value("BenchmarkCameraMotion", m_Config.BenchmarkCameraMotion);
++        m_Config.BenchmarkFixedDelta = configData.value("BenchmarkFixedDelta", m_Config.BenchmarkFixedDelta);
+ 
+         m_Config.NoParticles           = configData.value("NoParticles", m_Config.NoParticles);
+         m_Config.NoParticleVariance    = configData.value("NoParticleVariance", m_Config.NoParticleVariance);
+@@ -1197,6 +1214,7 @@ namespace cauldron
+         m_Config.InvertedDepth         = true;
+         m_Config.OverrideSceneSamplers = true;
+         m_Config.BuildRayTracingAccelerationStructure = false;
++        m_Config.RayTracingLayout = "classic";
+ 
+         // Perf defaults
+         m_Config.BenchmarkAppend       = false;
+@@ -1498,9 +1516,8 @@ namespace cauldron
+                     continue;
+                 }
+ 
+-                // Force FPS limiting on (GPU) when doing benchmarking
+-                m_Config.LimitFPS = true;
+-                m_Config.GPULimitFPS = true;
++                m_Config.LimitFPS = !m_Config.BenchmarkRawTimings;
++                m_Config.GPULimitFPS = !m_Config.BenchmarkRawTimings;
+                 m_Config.LimitedFrameRate = 60;
+ 
+                 // cycle through all the options until we hit the next core command line option or end of arguments
+@@ -1759,7 +1776,8 @@ namespace cauldron
+         m_pProfiler->BeginCPUFrame();
+ 
+         static bool loggedLoadingTime = false;
+-        if (!loggedLoadingTime && !m_pContentManager->IsCurrentlyLoading())
++        const bool contentReady = !m_pContentManager->IsCurrentlyLoading();
++        if (!loggedLoadingTime && contentReady)
+         {
+             // Log the time it took to load
+             double loadDelta = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now() - m_LoadingStartTime).count() / 1000.0;
+@@ -1769,7 +1787,7 @@ namespace cauldron
+ 
+         if (m_Config.EnableBenchmark)
+         {
+-            if (!m_pContentManager->IsCurrentlyLoading())
++            if (contentReady)
+             {
+                 if (m_PerfFrameCount == 0)
+                 {
+@@ -1794,6 +1812,42 @@ namespace cauldron
+                     // Get timings from last frame
+                     const std::vector<TimingInfo>& cpuTimings = m_pProfiler->GetCPUTimings();
+                     const std::vector<TimingInfo>& gpuTimings = m_pProfiler->GetGPUTimings();
++                    if (m_Config.BenchmarkRawTimings && ++m_BenchmarkReadyFrames > 30 &&
++                        m_BenchmarkRawFrames.size() < m_Config.BenchmarkFrameDuration &&
++                        !cpuTimings.empty() && !gpuTimings.empty())
++                    {
++                        const auto span = [](const std::vector<TimingInfo>& timings) {
++                            auto start = timings.front().StartTime;
++                            auto end = timings.front().EndTime;
++                            for (const auto& timer : timings)
++                            {
++                                start = (std::min)(start, timer.StartTime);
++                                end = (std::max)(end, timer.EndTime);
++                            }
++                            return (end - start).count() * 1.0e-6;
++                        };
++                        json gpuPasses = json::object();
++                        for (const auto& timing : gpuTimings)
++                        {
++                            const auto key = WStringToString(timing.Label);
++                            gpuPasses[key] = gpuPasses.value(key, 0.0) + timing.GetDuration().count() * 1.0e-6;
++                        }
++                        LocalVideoMemoryInfo memory{};
++                        m_pDevice->QueryLocalVideoMemoryInfo(memory);
++                        double selectionMs = 0.0;
++                        for (const auto& timing : cpuTimings)
++                            if (timing.Label == L"RT layout selection and submission")
++                                selectionMs += timing.GetDuration().count() * 1.0e-6;
++                        m_BenchmarkRawFrames.push_back({
++                            {"frame", m_FrameID}, {"simulation_frame", m_BenchmarkSimulationFrame},
++                            {"wall_ms", m_BenchmarkWallDelta * 1000.0},
++                            {"cpu_span_ms", span(cpuTimings)}, {"gpu_span_ms", span(gpuTimings)},
++                            {"display_width", m_ResolutionInfo.DisplayWidth}, {"display_height", m_ResolutionInfo.DisplayHeight},
++                            {"render_width", m_ResolutionInfo.RenderWidth}, {"render_height", m_ResolutionInfo.RenderHeight},
++                            {"vram_bytes", memory.CurrentUsage}, {"gpu_pass_ms", std::move(gpuPasses)},
++                            {"layout_cpu_ms", selectionMs}
++                        });
++                    }
+ 
+                     // aggregate stats
+                     if (m_CpuPerfStats.size() != cpuTimings.size() || m_GpuPerfStats.size() != gpuTimings.size())
+@@ -1864,7 +1918,14 @@ namespace cauldron
+ 
+         // Update frame time (so that it is in seconds)
+         std::chrono::time_point<std::chrono::system_clock> now = std::chrono::system_clock::now();
+-        m_DeltaTime = std::chrono::duration<double, std::milli>(now - m_LastFrameTime).count() / 1000.0;
++        m_BenchmarkWallDelta = std::chrono::duration<double, std::milli>(now - m_LastFrameTime).count() / 1000.0;
++        m_DeltaTime = m_BenchmarkWallDelta;
++        if (m_Config.EnableBenchmark && m_Config.BenchmarkFixedDelta > 0.0)
++        {
++            m_DeltaTime = contentReady ? m_Config.BenchmarkFixedDelta : 0.0;
++            if (contentReady)
++                ++m_BenchmarkSimulationFrame;
++        }
+         m_LastFrameTime = now;
+ 
+ #if defined(_DX12)
+@@ -1962,7 +2023,8 @@ namespace cauldron
+         // Stop running if the perf dump timer ran out
+         // If no timer is set, the stop time is UINT32_MAX, which should be high enough to not occur with normal operation
+         // (it would take 50 days at 1000 FPS)
+-        if (m_PerfFrameCount == m_Config.BenchmarkFrameDuration)
++        const auto measured = m_Config.BenchmarkRawTimings ? static_cast<int64_t>(m_BenchmarkRawFrames.size()) : m_PerfFrameCount;
++        if (measured == m_Config.BenchmarkFrameDuration)
+         {
+             m_StopTime = std::chrono::steady_clock::now();
+ 
+diff --git a/Kits/Cauldron2/framework/core/framework.h b/Kits/Cauldron2/framework/core/framework.h
+index 4ab1607..6e2806d 100644
+--- a/Kits/Cauldron2/framework/core/framework.h
++++ b/Kits/Cauldron2/framework/core/framework.h
+@@ -182,6 +182,7 @@ namespace cauldron
+ 
+         // Acceleration Structure
+         bool BuildRayTracingAccelerationStructure : 1;
++        std::string RayTracingLayout;
+ 
+         // For automation support
+         bool NoParticles : 1;
+@@ -248,6 +249,9 @@ namespace cauldron
+         uint32_t                      BenchmarkFrameDuration = static_cast<uint32_t>(-1);
+         std::wstring                  BenchmarkPath = L"";
+         float                         BenchmarkDeviationFilterFactor = 1.0f;
++        bool                          BenchmarkRawTimings = false;
++        bool                          BenchmarkCameraMotion = false;
++        double                        BenchmarkFixedDelta = 0.0;
+ 
+         std::vector<std::pair<std::wstring, std::wstring>> BenchmarkPermutationOptions = {};
+ 
+@@ -679,6 +683,7 @@ namespace cauldron
+          * @brief   Gets the current frame ID.
+          */
+         uint64_t GetFrameID() const { return m_FrameID; }
++        uint32_t GetBenchmarkSimulationFrame() const { return m_BenchmarkSimulationFrame; }
+ 
+         /**
+          * @brief   Query whether the sample is currently running.
+@@ -815,6 +820,10 @@ namespace cauldron
+         std::chrono::time_point<std::chrono::system_clock> m_LoadingStartTime;
+         std::chrono::time_point<std::chrono::system_clock> m_LastFrameTime;
+         double                  m_DeltaTime = 0.0;
++        double                  m_BenchmarkWallDelta = 0.0;
++        uint32_t                m_BenchmarkReadyFrames = 0;
++        uint32_t                m_BenchmarkSimulationFrame = 0;
++        json                    m_BenchmarkRawFrames = json::array();
+         uint64_t                m_FrameID   = static_cast<uint64_t>(-1); // Start at -1 so that the first frame is 0 (as we increment on begin frame)
+         CommandList*            m_pCmdListForFrame = nullptr;            // Valid between Begin/EndFrame only
+ 
+diff --git a/Kits/Cauldron2/framework/core/loaders/gltfloader.cpp b/Kits/Cauldron2/framework/core/loaders/gltfloader.cpp
+index 0368e80..8911f60 100644
+--- a/Kits/Cauldron2/framework/core/loaders/gltfloader.cpp
++++ b/Kits/Cauldron2/framework/core/loaders/gltfloader.cpp
+@@ -1594,6 +1594,9 @@ namespace cauldron
+                     transform = translationMatrix * rotationMatrix * scaleMatrix;
+                 }
+ 
++#if defined(_VK)
++                pNewEntity->SetRtLocalTransform(transform);
++#endif
+                 // Process hierarchy (used for non animated models)
+                 if (pParentEntity)
+                     pNewEntity->SetTransform(pParentEntity->GetTransform() * transform);
+diff --git a/Kits/Cauldron2/framework/core/win/framework_win.cpp b/Kits/Cauldron2/framework/core/win/framework_win.cpp
+index ec2dfbd..9fdd0f5 100644
+--- a/Kits/Cauldron2/framework/core/win/framework_win.cpp
++++ b/Kits/Cauldron2/framework/core/win/framework_win.cpp
+@@ -67,7 +67,7 @@ namespace cauldron
+ 
+         // Setup the window for the sample
+         m_WindowRect = { 0, 0, (LONG)m_pFramework->m_Config.Width, (LONG)m_pFramework->m_Config.Height };
+-        m_WindowStyle = WS_OVERLAPPEDWINDOW;
++        m_WindowStyle = m_pFramework->m_Config.BenchmarkRawTimings ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+         AdjustWindowRect(&m_WindowRect, m_WindowStyle, FALSE);
+ 
+         // This makes sure that in a multi-monitor setup with different resolutions, get monitor info returns correct dimensions
+@@ -280,6 +280,8 @@ namespace cauldron
+ 
+     void FrameworkInternal::OnWindowMove()
+     {
++        if (!m_WindowHandle || !GetFramework()->GetSwapChain())
++            return;
+         HMONITOR currentMonitor = MonitorFromWindow(m_WindowHandle, MONITOR_DEFAULTTONEAREST);
+         if (m_Monitor != currentMonitor && GetFramework()->GetSwapChain()->GetSwapChainDisplayMode() != DisplayMode::DISPLAYMODE_LDR)
+         {
+@@ -344,7 +346,14 @@ namespace cauldron
+     int32_t FrameworkInternal::Run()
+     {
+         // Show the window if needed
+-        ShowWindow(m_WindowHandle, m_CmdShow);
++        if (m_pFramework->m_Config.BenchmarkRawTimings)
++        {
++            ShowWindow(m_WindowHandle, SW_SHOWNOACTIVATE);
++            SetWindowPos(m_WindowHandle, nullptr, 0, 0, m_pFramework->m_Config.Width,
++                         m_pFramework->m_Config.Height, SWP_NOZORDER | SWP_NOACTIVATE);
++        }
++        else
++            ShowWindow(m_WindowHandle, m_CmdShow);
+ 
+         // Init presentation mode
+         m_PresentationMode = m_pFramework->m_Config.Fullscreen ? PRESENTATIONMODE_BORDERLESS_FULLSCREEN : PRESENTATIONMODE_WINDOWED;
+@@ -392,7 +401,7 @@ namespace cauldron
+             }
+ 
+             // Only update if we aren't minimized and we aren't quitting
+-            if (!m_pFramework->m_pImpl->m_Minimized && !m_pFramework->m_pImpl->m_Quitting)
++            if (msg.message != WM_QUIT && !m_pFramework->m_pImpl->m_Minimized && !m_pFramework->m_pImpl->m_Quitting)
+             {
+                 if (m_sendResizeEvent)
+                 {
+diff --git a/Kits/Cauldron2/framework/render/mesh.h b/Kits/Cauldron2/framework/render/mesh.h
+index 4f72f34..66a5804 100644
+--- a/Kits/Cauldron2/framework/render/mesh.h
++++ b/Kits/Cauldron2/framework/render/mesh.h
+@@ -208,6 +208,9 @@ namespace cauldron
+          */
+         const uint32_t GetMeshIndex() const { return m_Index; }
+ 
++        void SetReflectionMeshIndex(uint32_t index) { m_ReflectionMeshIndex = index; }
++        uint32_t GetRayHitMeshIndex() const { return m_ReflectionMeshIndex ? m_ReflectionMeshIndex : m_Index; }
++
+         void setAnimatedBlas(bool animatedBlas) { m_bAnimatedBLAS = animatedBlas; }
+         const bool HasAnimatedBlas() const { return m_bAnimatedBLAS; }
+ 
+@@ -219,6 +222,7 @@ namespace cauldron
+ 
+         BLAS*                   m_pBlas;
+         uint32_t                m_Index;
++        uint32_t                m_ReflectionMeshIndex = 0;
+         std::wstring            m_Name;
+         bool                    m_bAnimatedBLAS = false;
+         std::vector<Surface*>   m_Surfaces;
+diff --git a/Kits/Cauldron2/framework/render/rendermodules/raytracing/raytracingrendermodule.cpp b/Kits/Cauldron2/framework/render/rendermodules/raytracing/raytracingrendermodule.cpp
+index 96cbcb5..66dc85b 100644
+--- a/Kits/Cauldron2/framework/render/rendermodules/raytracing/raytracingrendermodule.cpp
++++ b/Kits/Cauldron2/framework/render/rendermodules/raytracing/raytracingrendermodule.cpp
+@@ -106,6 +106,14 @@ void RayTracingRenderModule::OnNewContentLoaded(ContentBlock* pContentBlock)
+ 
+ }
+ 
+-void RayTracingRenderModule::OnContentUnloaded(ContentBlock*)
++void RayTracingRenderModule::OnContentUnloaded(ContentBlock* content)
+ {
++    std::lock_guard<std::mutex> lock(m_CriticalSection);
++    GetScene()->GetASManager()->InvalidateGroupingCache();
++    for (const auto* entity : content->EntityDataBlocks)
++    {
++        m_RTAnimatedMeshes.erase(std::remove_if(m_RTAnimatedMeshes.begin(), m_RTAnimatedMeshes.end(),
++            [entity](const RTAnimatedMeshes& mesh) { return mesh.pMeshComponent->GetOwner() == entity->pEntity; }),
++            m_RTAnimatedMeshes.end());
++    }
+ }
+diff --git a/Kits/Cauldron2/framework/render/rendermodules/tonemapping/tonemappingrendermodule.cpp b/Kits/Cauldron2/framework/render/rendermodules/tonemapping/tonemappingrendermodule.cpp
+index 8a63b96..3762eaf 100644
+--- a/Kits/Cauldron2/framework/render/rendermodules/tonemapping/tonemappingrendermodule.cpp
++++ b/Kits/Cauldron2/framework/render/rendermodules/tonemapping/tonemappingrendermodule.cpp
+@@ -36,9 +36,9 @@
+ 
+ 
+ #define FFX_CPU
+-#include "../../../../../../FidelityFX/upscalers/fsr3/include/ffx_spd.h"
+-#include "../../../../../../FidelityFX/api/internal/gpu/ffx_core.h"
+-#include "../../../../../../FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h"
++#include "../../../../../FidelityFX/upscalers/fsr3/include/ffx_spd.h"
++#include "../../../../../FidelityFX/api/internal/gpu/ffx_core.h"
++#include "../../../../../FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h"
+ 
+ using namespace cauldron;
+ 
+diff --git a/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.cpp b/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.cpp
+index 4c8d43f..94e793e 100644
+--- a/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.cpp
++++ b/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.cpp
+@@ -323,6 +323,8 @@ namespace cauldron
+ 
+     void UIRenderModule::Execute(double, CommandList* pCmdList)
+     {
++        if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkRawTimings)
++            return;
+         GPUScopedProfileCapture UIMarker(pCmdList, L"UI");
+ 
+         // If upscaler is enabled, we NEED to have hit the upscaler by now!
+diff --git a/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.h b/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.h
+index e6dd046..fb63c00 100644
+--- a/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.h
++++ b/Kits/Cauldron2/framework/render/rendermodules/ui/uirendermodule.h
+@@ -26,7 +26,7 @@
+ #include "../../../shaders/shadercommon.h"
+ #include "../../../shaders/uicommon.h"
+ 
+-#include "../../../../../../OpenSource/imgui/imgui.h"
++#include "../../../../../OpenSource/imgui/imgui.h"
+ 
+ namespace cauldron
+ {
+diff --git a/Kits/Cauldron2/framework/render/rtresources.h b/Kits/Cauldron2/framework/render/rtresources.h
+index 4e9db90..1c85614 100644
+--- a/Kits/Cauldron2/framework/render/rtresources.h
++++ b/Kits/Cauldron2/framework/render/rtresources.h
+@@ -38,6 +38,7 @@
+ namespace cauldron
+ {
+     class Mesh;
++    class Entity;
+     class CommandList;
+     struct VertexBufferInformation;
+ 
+@@ -162,6 +163,8 @@ namespace cauldron
+         const Mesh* Mesh = nullptr;         ///< A mesh instance.
+         const Mat4& Transform;              ///< The mesh instance's transform.
+         const BLAS* AnimatedBlas = nullptr; ///< A pointer to the animated Blas
++        const Entity* Group = nullptr;
++        const Entity* Source = nullptr;
+     };
+ 
+     /**
+@@ -190,6 +193,7 @@ namespace cauldron
+          * @brief   Updates all managed <c><i>ASInstance</i></c>s and build the top level acceleration structure.
+          */
+         virtual void Update(CommandList* pCmdList) = 0;
++        virtual void InvalidateGroupingCache() {}
+ 
+         /**
+          * @brief   Returns the top level acceleration structure.
+@@ -199,7 +203,8 @@ namespace cauldron
+         /**
+          * @brief   Pushes a new <c><i>ASInstance</i></c> for a <c><i>Mesh</i></c> to the managed list of instances.
+          */
+-        void PushInstance(const Mesh* pMesh, const Mat4& transform, const BLAS* animatedBlas = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas}); }
++        void PushInstance(const Mesh* pMesh, const Mat4& transform, const BLAS* animatedBlas = nullptr,
++                          const Entity* group = nullptr, const Entity* source = nullptr) { m_ManagedInstances.push({pMesh, transform, animatedBlas, group, source}); }
+ 
+     private:
+         NO_COPY(ASManager)
+diff --git a/Kits/Cauldron2/framework/render/vk/device_vk.cpp b/Kits/Cauldron2/framework/render/vk/device_vk.cpp
+index d116713..8e70b43 100644
+--- a/Kits/Cauldron2/framework/render/vk/device_vk.cpp
++++ b/Kits/Cauldron2/framework/render/vk/device_vk.cpp
+@@ -28,6 +28,7 @@
+ #include "buffer_vk.h"
+ #include "commandlist_vk.h"
+ #include "device_vk.h"
++#include "vk_amdx_multi_level_acceleration_structure.h"
+ #include "profiler_vk.h"
+ #include "sampler_vk.h"
+ #include "swapchain_vk.h"
+@@ -830,6 +831,15 @@ namespace cauldron
+         // for SM 6.5
+         VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = {};
+         deviceCreator.TryAddExtensionFeature(VK_KHR_RAY_QUERY_EXTENSION_NAME, &rayQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
++        VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{};
++        VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX mdlas{};
++        if (pConfig->BuildRayTracingAccelerationStructure &&
++            deviceCreator.TryAddExtensionFeature(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &maintenance5,
++                                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR))
++        {
++            deviceCreator.TryAddExtensionFeature(VK_AMDX_MULTI_LEVEL_ACCELERATION_STRUCTURE_EXTENSION_NAME, &mdlas,
++                                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX);
++        }
+ 
+         VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures = {};
+         deviceCreator.TryAddExtensionFeature(VK_EXT_MESH_SHADER_EXTENSION_NAME, &meshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
+@@ -962,6 +972,13 @@ namespace cauldron
+         // for SM 6.3
+         if (accelerationStructureFeatures.accelerationStructure == VK_TRUE)
+             deviceCreator.AppendNextFeature(&accelerationStructureFeatures);
++        m_MdlasEnabled = mdlas.multiLevelAccelerationStructure && maintenance5.maintenance5 &&
++                         accelerationStructureFeatures.accelerationStructure && rayQueryFeatures.rayQuery;
++        if (m_MdlasEnabled)
++        {
++            deviceCreator.AppendNextFeature(&maintenance5);
++            deviceCreator.AppendNextFeature(&mdlas);
++        }
+ 
+         if (rayTracingPipelinesFeatures.rayTracingPipeline == VK_TRUE && vulkan12Features.bufferDeviceAddress == VK_TRUE)
+         {
+@@ -2118,7 +2135,7 @@ namespace cauldron
+             
+         // VK_SUBOPTIMAL_KHR can be sent on success
+         // is VK_ERROR_OUT_OF_DATE_KHR acceptable?
+-        CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR, L"Failed to present");
++        CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR, L"Failed to present (VkResult %d)", res);
+ 
+         return m_LatestSemaphoreValue;
+     }
+diff --git a/Kits/Cauldron2/framework/render/vk/device_vk.h b/Kits/Cauldron2/framework/render/vk/device_vk.h
+index 0f0c944..fe649f9 100644
+--- a/Kits/Cauldron2/framework/render/vk/device_vk.h
++++ b/Kits/Cauldron2/framework/render/vk/device_vk.h
+@@ -97,6 +97,7 @@ namespace cauldron
+         VkDevice VKDevice() { return m_Device; }
+         const VkPhysicalDevice VKPhysicalDevice() const { return m_PhysicalDevice; }
+         VmaAllocator GetVmaAllocator() const { return m_VmaAllocator; }
++        bool SupportsMdlas() const { return m_MdlasEnabled; }
+         VkSampler GetDefaultSampler() const { return m_DefaultSampler; }
+         BufferAddressInfo GetDepthToColorCopyBuffer(VkDeviceSize size);
+ 
+@@ -267,6 +268,7 @@ namespace cauldron
+         PFN_vkCreateAccelerationStructureKHR        m_vkCreateAccelerationStructureKHR = nullptr;
+         PFN_vkDestroyAccelerationStructureKHR       m_vkDestroyAccelerationStructureKHR = nullptr;
+         PFN_vkGetAccelerationStructureDeviceAddressKHR m_vkGetAccelerationStructureDeviceAddressKHR = nullptr;
++        bool m_MdlasEnabled = false;
+         PFN_vkCmdBuildAccelerationStructuresKHR     m_vkCmdBuildAccelerationStructuresKHR = nullptr;
+ 
+         // hdr helpers
+diff --git a/Kits/Cauldron2/framework/render/vk/parameterset_vk.h b/Kits/Cauldron2/framework/render/vk/parameterset_vk.h
+index 68a187b..7f994e1 100644
+--- a/Kits/Cauldron2/framework/render/vk/parameterset_vk.h
++++ b/Kits/Cauldron2/framework/render/vk/parameterset_vk.h
+@@ -46,6 +46,20 @@ namespace cauldron
+ 
+         virtual void OnResourceResized() override;
+ 
++        // The caller must wait for all in-flight uses before changing shared SRVs.
++        template<typename Update>
++        void WriteAllBufferedSetsAfterIdle(Update&& update)
++        {
++            struct RestoreUsage
++            {
++                UsageState& state;
++                UsageState prior;
++                ~RestoreUsage() { state = prior; }
++            } restore{m_UsageState, m_UsageState};
++            m_UsageState = UsageState::Unbound;
++            update(*this);
++        }
++
+     private:
+         friend class ParameterSet;
+         ParameterSetInternal(RootSignature* pRootSignature, ResourceView* pImmediateViews);
+diff --git a/Kits/Cauldron2/framework/render/vk/pipelinedesc_vk.h b/Kits/Cauldron2/framework/render/vk/pipelinedesc_vk.h
+index 3be1211..5565cf1 100644
+--- a/Kits/Cauldron2/framework/render/vk/pipelinedesc_vk.h
++++ b/Kits/Cauldron2/framework/render/vk/pipelinedesc_vk.h
+@@ -48,6 +48,7 @@ namespace cauldron
+         std::array<VkVertexInputAttributeDescription, static_cast<uint32_t>(VertexAttributeType::Count)> m_AttributeDescriptions;
+ 
+         RootSignature* m_pRootSignature = nullptr;
++        bool m_AllowMdlas = false;
+         VkPipelineVertexInputStateCreateInfo   m_VertexInputInfo = {};
+         VkPipelineRasterizationStateCreateInfo m_RasterizationState = {};
+         VkPipelineMultisampleStateCreateInfo   m_MultisampleState = {};
+diff --git a/Kits/Cauldron2/framework/render/vk/pipelineobject_vk.cpp b/Kits/Cauldron2/framework/render/vk/pipelineobject_vk.cpp
+index e5ba532..252a1b2 100644
+--- a/Kits/Cauldron2/framework/render/vk/pipelineobject_vk.cpp
++++ b/Kits/Cauldron2/framework/render/vk/pipelineobject_vk.cpp
+@@ -25,6 +25,8 @@
+ #include "pipelinedesc_vk.h"
+ #include "pipelineobject_vk.h"
+ #include "rootsignature_vk.h"
++#include "rtresources_vk.h"
++#include "vk_amdx_multi_level_acceleration_structure.h"
+ 
+ #include "../shaderbuilder.h"
+ #include "../../core/framework.h"
+@@ -361,7 +363,15 @@ namespace cauldron
+ 
+         VkComputePipelineCreateInfo pipelineInfo = {};
+         pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+-        pipelineInfo.pNext = nullptr;
++        VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
++        const auto& layout = GetConfig()->RayTracingLayout;
++        // The AMDX flag changes the compiled traversal code even when all instances reference BLASes.
++        // The switch layout can publish either TLAS at runtime, so its pipelines must accept MDLAS.
++        if (LayoutMayTraceMdlas(layout) && pipelineDesc.GetImpl()->m_AllowMdlas && pDevice->SupportsMdlas())
++        {
++            flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX;
++            pipelineInfo.pNext = &flags2;
++        }
+         pipelineInfo.flags = 0;
+         pipelineInfo.stage = pipelineShaders.m_Shaders[0];
+         pipelineInfo.layout = m_PipelineLayout;
+diff --git a/Kits/Cauldron2/framework/render/vk/rtresources_vk.cpp b/Kits/Cauldron2/framework/render/vk/rtresources_vk.cpp
+index ade0879..3d5ec67 100644
+--- a/Kits/Cauldron2/framework/render/vk/rtresources_vk.cpp
++++ b/Kits/Cauldron2/framework/render/vk/rtresources_vk.cpp
+@@ -27,12 +27,125 @@
+ #include "gpuresource_vk.h"
+ #include "profiler_vk.h"
+ #include "rtresources_vk.h"
++#include "vk_amdx_multi_level_acceleration_structure.h"
+ 
++#include "../../core/components/animationcomponent.h"
+ #include "../../core/components/meshcomponent.h"
+ #include "../../core/framework.h"
++#include "../../core/scene.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <limits>
++#include <map>
++#include <optional>
++#include <string_view>
++#include <unordered_map>
+ 
+ namespace cauldron
+ {
++    namespace
++    {
++        using Instance = VkAccelerationStructureInstanceKHR;
++
++        Instance MakeInstance(const Mat4& transform, VkDeviceAddress address, uint32_t id)
++        {
++            Instance instance{};
++            memcpy(&instance.transform, math::toFloatPtr(math::transpose(transform)), sizeof(instance.transform));
++            instance.mask = 0xff;
++            instance.instanceCustomIndex = id;
++            instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
++            instance.accelerationStructureReference = address;
++            return instance;
++        }
++
++        void AsBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags srcAccess,
++                       VkPipelineStageFlags dst, VkAccessFlags dstAccess)
++        {
++            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess};
++            vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
++        }
++
++        void UploadInstances(VkCommandBuffer cmd, const Buffer* buffer, const std::vector<Instance>& instances)
++        {
++            const auto* bytes = reinterpret_cast<const uint8_t*>(instances.data());
++            const size_t size = instances.size() * sizeof(Instance);
++            for (size_t offset = 0; offset < size; offset += 65536)
++                vkCmdUpdateBuffer(cmd, buffer->GetResource()->GetImpl()->GetBuffer(), offset,
++                                  std::min<size_t>(65536, size - offset), bytes + offset);
++            AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT);
++        }
++
++        struct Bounds
++        {
++            static constexpr float Infinity = std::numeric_limits<float>::infinity();
++            std::array<float, 3> lower{Infinity, Infinity, Infinity};
++            std::array<float, 3> upper{-Infinity, -Infinity, -Infinity};
++
++            void Include(const Bounds& other)
++            {
++                for (size_t axis = 0; axis < 3; ++axis)
++                {
++                    lower[axis] = (std::min)(lower[axis], other.lower[axis]);
++                    upper[axis] = (std::max)(upper[axis], other.upper[axis]);
++                }
++            }
++
++            Bounds Transform(const VkTransformMatrixKHR& transform) const
++            {
++                Bounds result;
++                for (size_t row = 0; row < 3; ++row)
++                {
++                    result.lower[row] = result.upper[row] = transform.matrix[row][3];
++                    for (size_t col = 0; col < 3; ++col)
++                    {
++                        const float a = transform.matrix[row][col] * lower[col];
++                        const float b = transform.matrix[row][col] * upper[col];
++                        result.lower[row] += (std::min)(a, b);
++                        result.upper[row] += (std::max)(a, b);
++                    }
++                }
++                return result;
++            }
++
++            float ProjectedArea() const
++            {
++                const float x = upper[0] - lower[0];
++                const float y = upper[1] - lower[1];
++                const float z = upper[2] - lower[2];
++                return x * y + x * z + y * z;
++            }
++        };
++
++        Bounds MeshBounds(const Mesh& mesh)
++        {
++            Bounds result;
++            for (uint32_t i = 0; i < mesh.GetNumSurfaces(); ++i)
++            {
++                const auto* surface = mesh.GetSurface(i);
++                if (surface->HasTranslucency())
++                    continue;
++                const auto center = surface->Center();
++                const auto radius = surface->Radius();
++                result.Include({{center.getX() - radius.getX(), center.getY() - radius.getY(), center.getZ() - radius.getZ()},
++                                {center.getX() + radius.getX(), center.getY() + radius.getY(), center.getZ() + radius.getZ()}});
++            }
++            return result;
++        }
++
++        VkAccelerationStructureGeometryKHR InstanceGeometry(const Buffer* input)
++        {
++            VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
++            geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
++            geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
++            geometry.geometry.instances.data.deviceAddress = input->GetResource()->GetImpl()->GetDeviceAddress();
++            return geometry;
++        }
++    }
++
+     Buffer* CreateScratchBuffer(uint64_t size, const std::wstring& name)
+     {
+         BufferDesc bufferDesc;
+@@ -73,12 +186,34 @@ namespace cauldron
+     void BLASInternal::Build(cauldron::CommandList* pCmdList)
+     {
+         VkAccelerationStructureBuildRangeInfoKHR* blasRanges[] = {m_VKRTBuildRangeInfos.data()};
+-
+-        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(pCmdList->GetImpl()->VKCmdBuffer(), 1, &m_VKRTAccelStructInputs, blasRanges);
++        const VkCommandBuffer cmd = pCmdList->GetImpl()->VKCmdBuffer();
++        auto build = m_VKRTAccelStructInputs;
++        constexpr uint32_t RebuildInterval = 60;
++        if (m_AllowRefit && (m_BuildCount++ % RebuildInterval != 0))
++        {
++            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
++            build.srcAccelerationStructure = m_VKBLAS;
++        }
++        AsBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
++                      (m_AllowRefit ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0),
++                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                      VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
++                  VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
++                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
++                      VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
++        GetDevice()->GetImpl()->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &build, blasRanges);
++        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
++                  VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
++                  VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+     }
+ 
+     void BLASInternal::AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions)
+     {
++        // A skinned mesh has a rest-pose BLAS and a separate BLAS backed by its skinned vertices.
++        const auto& layout = GetConfig()->RayTracingLayout;
++        m_AllowRefit = (layout == "classic-refit" || layout == "hybrid-refit") &&
++                       pMesh->HasAnimatedBlas() && pMesh->GetStaticBlas() != this;
+         VkAccelerationStructureGeometryKHR desc;
+         desc.sType        = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+         desc.pNext        = nullptr;
+@@ -147,6 +282,8 @@ namespace cauldron
+         m_VKRTAccelStructInputs.type  = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+         m_VKRTAccelStructInputs.mode  = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+         m_VKRTAccelStructInputs.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
++        if (m_AllowRefit)
++            m_VKRTAccelStructInputs.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+         m_VKRTAccelStructInputs.pNext = nullptr;
+         m_VKRTAccelStructInputs.geometryCount = static_cast<uint32_t>(m_VKRTGeometries.size());
+         m_VKRTAccelStructInputs.pGeometries   = m_VKRTGeometries.data();
+@@ -161,7 +298,9 @@ namespace cauldron
+         // ------------------------- //
+         // Allocate Memory for AS
+         // ------------------------- //
+-        m_pScratchBuffer = CreateScratchBuffer(sizeInfo.buildScratchSize, L"AS::BLAS_ScratchBuffer");
++        const auto scratchBytes = m_AllowRefit ? (std::max)(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize) :
++                                                 sizeInfo.buildScratchSize;
++        m_pScratchBuffer = CreateScratchBuffer(scratchBytes, L"AS::BLAS_ScratchBuffer");
+         m_pBackingBuffer = CreateASBuffer(sizeInfo.accelerationStructureSize, L"AS::BLAS_BackingResource");
+ 
+         // Create AS Handle
+@@ -175,6 +314,9 @@ namespace cauldron
+         desc.type   = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+ 
+         pDevice->GetCreateAccelerationStructureKHR()(pDevice->VKDevice(), &desc, nullptr, &m_VKBLAS);
++        VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
++        address.accelerationStructure = m_VKBLAS;
++        m_Address = pDevice->GetGetAccelerationStructureDeviceAddressKHR()(pDevice->VKDevice(), &address);
+ 
+         m_VKRTAccelStructInputs.dstAccelerationStructure  = m_VKBLAS;
+         m_VKRTAccelStructInputs.scratchData.deviceAddress = m_pScratchBuffer->GetResource()->GetImpl()->GetDeviceAddress();
+@@ -188,32 +330,59 @@ namespace cauldron
+         return new TLASInternal();
+     }
+ 
+-    TLASInternal::TLASInternal() : 
+-        TLAS()
++    TLASInternal::TLASInternal() :
++        TLAS(),
++        m_BuildFlags((GetConfig()->RayTracingLayout == "classic-refit" || GetConfig()->RayTracingLayout == "hybrid-refit") ?
++                         VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR : 0)
+     {
+-        m_pScratchBuffer = CreateScratchBuffer(TOTAL_TLAS_SCRATCH_SIZE, L"AS::TLAS_ScratchBuffer");
+-        m_pBackingBuffer = CreateASBuffer(TOTAL_TLAS_SIZE, L"AS::TLAS_BackingResource");
+-
+-        // Create AS Handle
+-        VkAccelerationStructureCreateInfoKHR desc{};
+-        desc.sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+-        desc.pNext  = nullptr;
+-
+-        BufferAddressInfo addressInfo = m_pBackingBuffer->GetAddressInfo();
+-        desc.buffer = addressInfo.GetImpl()->Buffer;
+-        desc.size   = TOTAL_TLAS_SIZE;
+-        desc.type   = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
++        Reserve(1);
++    }
+ 
+-        DeviceInternal* pDevice = GetDevice()->GetImpl();
+-        pDevice->GetCreateAccelerationStructureKHR()(pDevice->VKDevice(), &desc, nullptr, &m_VKTLAS);
++    void TLASInternal::Reserve(uint32_t count)
++    {
++        if (count <= m_Capacity)
++            return;
++        CauldronAssert(ASSERT_CRITICAL, count <= MAX_INSTANCES, L"TLAS instance capacity exceeded");
++        uint32_t capacity = 1;
++        while (capacity < count)
++            capacity *= 2;
++        DeviceInternal* device = GetDevice()->GetImpl();
++        if (m_VKTLAS)
++        {
++            GetDevice()->FlushAllCommandQueues();
++            device->GetDestroyAccelerationStructureKHR()(device->VKDevice(), m_VKTLAS, nullptr);
++            m_VKTLAS = VK_NULL_HANDLE;
++            delete m_pInstanceBuffer;
++            delete m_pScratchBuffer;
++            delete m_pBackingBuffer;
++        }
+ 
+-        // Create Instance Buffer
+         BufferDesc instanceBufferDesc = {};
+         instanceBufferDesc.Type       = BufferType::Data;
+         instanceBufferDesc.Flags      = ResourceFlags::AllowUnorderedAccess;
+-        instanceBufferDesc.Size       = sizeof(VkAccelerationStructureInstanceKHR) * MAX_INSTANCES;
++        instanceBufferDesc.Size       = sizeof(Instance) * capacity;
+         instanceBufferDesc.Name       = L"InstanceBuffer";
+         m_pInstanceBuffer             = Buffer::CreateBufferResource(&instanceBufferDesc, ResourceState::CommonResource);
++        const auto geometry = InstanceGeometry(m_pInstanceBuffer);
++        VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
++        build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
++        build.flags = m_BuildFlags;
++        build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++        build.geometryCount = 1;
++        build.pGeometries = &geometry;
++        VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
++        device->GetAccelerationStructureBuildSizesKHR()(device->VKDevice(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
++                                                        &build, &capacity, &size);
++        m_pScratchBuffer = CreateScratchBuffer(size.buildScratchSize, L"AS::TLAS_ScratchBuffer");
++        m_pBackingBuffer = CreateASBuffer(size.accelerationStructureSize, L"AS::TLAS_BackingResource");
++        VkAccelerationStructureCreateInfoKHR desc{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
++        desc.buffer = m_pBackingBuffer->GetAddressInfo().GetImpl()->Buffer;
++        desc.size = size.accelerationStructureSize;
++        desc.type = build.type;
++        const auto result = device->GetCreateAccelerationStructureKHR()(device->VKDevice(), &desc, nullptr, &m_VKTLAS);
++        CauldronAssert(ASSERT_CRITICAL, result == VK_SUCCESS, L"Failed to reserve TLAS backing.");
++        m_Capacity = capacity;
++        m_ResultBytes = size.accelerationStructureSize;
+     }
+ 
+     TLASInternal::~TLASInternal()
+@@ -227,12 +396,28 @@ namespace cauldron
+     void TLASInternal::Build(cauldron::CommandList* pCmdList)
+     {
+         if (m_VKInstances.empty())
++        {
++            m_Built = false;
++            return;
++        }
++        if (m_Built && !m_ForceRebuild && m_PreviousInstances.size() == m_VKInstances.size() &&
++            memcmp(m_PreviousInstances.data(), m_VKInstances.data(), m_VKInstances.size() * sizeof(Instance)) == 0)
+             return;
++        m_ForceRebuild = false;
++        m_PreviousInstances = m_VKInstances;
+ 
+         GPUScopedProfileCapture tlasMarker(pCmdList, L"TLAS::Build");
+ 
+         // Update instances
+-        m_pInstanceBuffer->CopyData(m_VKInstances.data(), sizeof(VkAccelerationStructureInstanceKHR) * m_VKInstances.size());
++        Reserve(static_cast<uint32_t>(m_VKInstances.size()));
++        VkCommandBuffer cmd = pCmdList->GetImpl()->VKCmdBuffer();
++        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                      VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
++                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
++                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
++                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
++                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
++        UploadInstances(cmd, m_pInstanceBuffer, m_VKInstances);
+ 
+         // ------------------------- //
+         // Get AS build Info
+@@ -247,6 +432,7 @@ namespace cauldron
+         VkAccelerationStructureBuildGeometryInfoKHR asInputs = {};
+         asInputs.sType                                       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+         asInputs.type                      = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
++        asInputs.flags                     = m_BuildFlags;
+         asInputs.geometryCount                               = 1;
+         asInputs.pGeometries                                 = &tlasGeometry;
+         asInputs.mode                      = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+@@ -263,6 +449,10 @@ namespace cauldron
+ 
+         Barrier asBarrier = Barrier::UAV(this->GetBuffer()->GetResource());
+         ResourceBarrier(pCmdList, 1, &asBarrier);
++        AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
++                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
++                  VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
++        m_Built = true;
+     }
+ 
+     void TLASInternal::AddInstance(const BLAS* pBlas, const Mat4& transform, uint32_t instanceID)
+@@ -274,7 +464,7 @@ namespace cauldron
+         tlasStructure.instanceShaderBindingTableRecordOffset = 0;
+ 
+         tlasStructure.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+-        tlasStructure.accelerationStructureReference = pBlas->GetBuffer()->GetResource()->GetImpl()->GetDeviceAddress();
++        tlasStructure.accelerationStructureReference = static_cast<const BLASInternal*>(pBlas)->GetAddress();
+ 
+         m_VKInstances.push_back(tlasStructure);
+     }
+@@ -287,32 +477,497 @@ namespace cauldron
+         return new ASManagerInternal();
+     }
+ 
++    struct ASManagerInternal::MdlasCache
++    {
++        static constexpr uint64_t PoseRetentionFrames = 8;
++        static constexpr uint64_t MiB = 1024 * 1024;
++        struct Request
++        {
++            uint32_t repeat = 0;
++            bool resolved = false;
++            VkDeviceAddress address = 0;
++        };
++        using Requests = std::unordered_map<std::string_view, Request>;
++
++        struct Group
++        {
++            std::vector<Instance> incoming, previous, relative;
++            std::vector<const Entity*> sources;
++            Instance top{};
++            std::string signature;
++            Bounds localBounds;
++            float minimumDistanceSquared = std::numeric_limits<float>::infinity();
++            uint64_t lastPackedFrame = 0;
++        };
++        struct Entry
++        {
++            std::unique_ptr<Buffer> result, scratch, input;
++            VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
++            VkDeviceAddress address = 0;
++            uint64_t resultBytes = 0;
++            uint64_t allocatedBytes = 0;
++            uint64_t lastUse = 0;
++            uint32_t count = 0;
++
++            ~Entry()
++            {
++                if (handle)
++                {
++                    auto* device = GetDevice()->GetImpl();
++                    device->GetDestroyAccelerationStructureKHR()(device->VKDevice(), handle, nullptr);
++                }
++            }
++        };
++        struct RetiredEntry
++        {
++            uint64_t fence;
++            std::unique_ptr<Entry> entry;
++        };
++        std::map<const Entity*, Group> groups;
++        std::unordered_map<VkDeviceAddress, Bounds> meshBounds;
++        std::vector<Group*> candidates;
++        Requests requests;
++        std::unordered_map<std::string, std::unique_ptr<Entry>> entries;
++        std::vector<RetiredEntry> retired;
++        std::atomic<bool> invalidate{false};
++        uint64_t frame = 0;
++        uint64_t allocated = 0;
++        uint64_t budget = 0;
++        uint64_t hits = 0, placementHits = 0, misses = 0, recycled = 0, evictions = 0, builds = 0, blocked = 0;
++        uint32_t previousPacked = 0;
++        bool rebuilt = false;
++
++        void BeginFrame()
++        {
++            rebuilt = false;
++            requests.clear();
++            if (!budget)
++            {
++                LocalVideoMemoryInfo memory{};
++                GetDevice()->QueryLocalVideoMemoryInfo(memory);
++                budget = std::clamp(memory.Budget / 512, 8 * MiB, 32 * MiB);
++            }
++            if (retired.empty())
++                return;
++            const auto completed = GetDevice()->QueryLastCompletedValue(CommandQueue::Graphics);
++            for (auto it = retired.begin(); it != retired.end();)
++            {
++                if (it->fence > completed)
++                {
++                    ++it;
++                    continue;
++                }
++                allocated -= it->entry->allocatedBytes;
++                it = retired.erase(it);
++            }
++        }
++
++        // All signatures requested this frame are pinned before resolving the first one.
++        auto FindIdle(uint32_t count, uint64_t age)
++        {
++            auto oldest = entries.end();
++            for (auto it = entries.begin(); it != entries.end(); ++it)
++            {
++                const auto& entry = *it->second;
++                if ((count && entry.count != count) || frame - entry.lastUse < age || requests.count(it->first))
++                    continue;
++                if (oldest == entries.end() || entry.lastUse < oldest->second->lastUse ||
++                    (entry.lastUse == oldest->second->lastUse && it->first < oldest->first))
++                    oldest = it;
++            }
++            return oldest;
++        }
++
++        bool MakeRoom(uint64_t bytes)
++        {
++            if (bytes > budget)
++                return false;
++            if (allocated <= budget - bytes)
++                return true;
++
++            uint64_t pending = 0;
++            for (const auto& item : retired)
++                pending += item.entry->allocatedBytes;
++            auto* device = GetDevice();
++            const auto fence = device->GetImpl()->GetLatestSemaphoreValue(CommandQueue::Graphics);
++            const auto completed = device->QueryLastCompletedValue(CommandQueue::Graphics);
++            while (allocated - pending > budget - bytes)
++            {
++                auto oldest = FindIdle(0, 1);
++                if (oldest == entries.end())
++                    break;
++                const auto size = oldest->second->allocatedBytes;
++                if (completed >= fence)
++                    allocated -= size;
++                else
++                {
++                    retired.push_back({fence, std::move(oldest->second)});
++                    pending += size;
++                }
++                entries.erase(oldest);
++                ++evictions;
++            }
++            return allocated <= budget - bytes;
++        }
++
++        VkDeviceAddress GetOrBuild(const std::string& key, const std::vector<Instance>& leaves, CommandList* cmdList,
++                                   std::optional<GPUScopedProfileCapture>& buildTimer)
++        {
++            auto found = entries.find(key);
++            if (found != entries.end())
++            {
++                ++hits;
++                found->second->lastUse = frame;
++                return found->second->address;
++            }
++            ++misses;
++            const auto count = static_cast<uint32_t>(leaves.size());
++            auto slot = FindIdle(count, PoseRetentionFrames);
++            VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
++            geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
++            geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
++            VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
++            build.type = VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
++            build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
++            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++            build.geometryCount = 1;
++            build.pGeometries = &geometry;
++
++            auto* device = GetDevice()->GetImpl();
++            std::unique_ptr<Entry> entry;
++            auto cmd = cmdList->GetImpl()->VKCmdBuffer();
++            if (slot != entries.end())
++            {
++                entry = std::move(slot->second);
++                entries.erase(slot);
++                // Old frames can still trace this address. Order new transfer/build work after all prior reads.
++                AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                               VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
++                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
++                              VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
++                          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
++                          VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
++                              VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
++                ++recycled;
++                ++evictions;
++            }
++            else
++            {
++                VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
++                device->GetAccelerationStructureBuildSizesKHR()(device->VKDevice(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
++                                                                &build, &count, &size);
++                const uint64_t bytes = size.accelerationStructureSize + size.buildScratchSize + count * sizeof(Instance);
++                if (!MakeRoom(bytes))
++                {
++                    ++blocked;
++                    return 0;
++                }
++                entry = std::make_unique<Entry>();
++                BufferDesc input{};
++                input.Type = BufferType::Data;
++                input.Size = static_cast<uint32_t>(count * sizeof(Instance));
++                input.Name = L"MDLAS child instances";
++                entry->input.reset(Buffer::CreateBufferResource(&input, ResourceState::CommonResource));
++                entry->result.reset(CreateASBuffer(size.accelerationStructureSize, L"MDLAS result"));
++                entry->scratch.reset(CreateScratchBuffer(size.buildScratchSize, L"MDLAS scratch"));
++                VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
++                create.type = build.type;
++                create.buffer = entry->result->GetAddressInfo().GetImpl()->Buffer;
++                create.size = size.accelerationStructureSize;
++                if (device->GetCreateAccelerationStructureKHR()(device->VKDevice(), &create, nullptr, &entry->handle) != VK_SUCCESS)
++                    return 0;
++                VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
++                address.accelerationStructure = entry->handle;
++                entry->address = device->GetGetAccelerationStructureDeviceAddressKHR()(device->VKDevice(), &address);
++                if (!entry->address)
++                    return 0;
++                entry->count = count;
++                entry->resultBytes = size.accelerationStructureSize;
++                entry->allocatedBytes = bytes;
++                allocated += bytes;
++            }
++
++            // One timestamp pair for this batch, including large streaming arrivals.
++            if (!buildTimer)
++                buildTimer.emplace(cmdList, L"MDLAS::Build");
++            geometry = InstanceGeometry(entry->input.get());
++            build.dstAccelerationStructure = entry->handle;
++            build.scratchData.deviceAddress = entry->scratch->GetResource()->GetImpl()->GetDeviceAddress();
++            UploadInstances(cmd, entry->input.get(), leaves);
++            VkAccelerationStructureBuildRangeInfoKHR range{};
++            range.primitiveCount = count;
++            const VkAccelerationStructureBuildRangeInfoKHR* ranges[] = {&range};
++            device->GetCmdBuildAccelerationStructuresKHR()(cmd, 1, &build, ranges);
++            AsBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
++                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
++            entry->lastUse = frame;
++            ++builds;
++            rebuilt = true;
++            return entries.emplace(key, std::move(entry)).first->second->address;
++        }
++    };
++
+     ASManagerInternal::ASManagerInternal() :
+         ASManager()
+     {
+-        m_pTlas = TLAS::CreateTLAS();
++        m_ClassicTlas.reset(TLAS::CreateTLAS());
++        m_pTlas = m_ClassicTlas.get();
++        m_Mdlas = std::make_unique<MdlasCache>();
+     }
+ 
+     ASManagerInternal::~ASManagerInternal()
+     {
+-        delete m_pTlas;
++        m_pTlas = nullptr;
++    }
++
++    void ASManagerInternal::InvalidateGroupingCache()
++    {
++        m_Mdlas->invalidate.store(true);
+     }
+ 
+     void ASManagerInternal::Update(cauldron::CommandList* pCmdList)
+     {
+-        static_cast<TLASInternal*>(m_pTlas)->Reset();
++        CPUScopedProfileCapture layoutMarker(L"RT layout selection and submission");
++        const auto& mode = GetConfig()->RayTracingLayout;
++        const bool adaptive = mode == "adaptive";
++        const bool hybridRefit = mode == "hybrid-refit";
++        const bool native = mode == "native" || (mode == "switch" && (m_Mdlas->frame / 90) % 2);
++        const bool selectGroups = (native || adaptive || hybridRefit) && GetDevice()->GetImpl()->SupportsMdlas();
++        if (mode == "switch")
++        {
++            if (selectGroups && !m_SwitchPackedTlas)
++                m_SwitchPackedTlas.reset(TLAS::CreateTLAS());
++            TLAS* next = selectGroups ? m_SwitchPackedTlas.get() : m_ClassicTlas.get();
++            if (m_pTlas != next)
++            {
++                // Keep both backing stores resident. The experimental driver is exercised at a drained frame boundary.
++                GetDevice()->FlushAllCommandQueues();
++                m_pTlas = next;
++            }
++        }
++        auto* tlas = static_cast<TLASInternal*>(m_pTlas);
++        if (m_Mdlas->invalidate.exchange(false))
++        {
++            GetDevice()->FlushAllCommandQueues();
++            m_Mdlas->entries.clear();
++            m_Mdlas->requests.clear();
++            m_Mdlas->groups.clear();
++            m_Mdlas->meshBounds.clear();
++            m_Mdlas->retired.clear();
++            m_Mdlas->allocated = 0;
++            static_cast<TLASInternal*>(m_ClassicTlas.get())->RequireRebuild();
++            if (m_SwitchPackedTlas)
++                static_cast<TLASInternal*>(m_SwitchPackedTlas.get())->RequireRebuild();
++        }
++        tlas->Reset();
++        if (selectGroups)
++        {
++            m_Mdlas->BeginFrame();
++            for (auto& pair : m_Mdlas->groups)
++            {
++                pair.second.incoming.clear();
++                pair.second.sources.clear();
++            }
++        }
++        uint32_t leafCount = 0;
+ 
+         while (!m_ManagedInstances.empty())
+         {
+             ASInstance& asInstance = m_ManagedInstances.front();
+ 
+             const BLAS* activeBlas = asInstance.Mesh->HasAnimatedBlas() ? asInstance.AnimatedBlas : asInstance.Mesh->GetStaticBlas();
+-            m_pTlas->AddInstance(activeBlas, asInstance.Transform, asInstance.Mesh->GetMeshIndex());
++            const uint32_t id = asInstance.Mesh->GetRayHitMeshIndex();
++            if (asInstance.AnimatedBlas)
++                tlas->RequireRebuild();
++            if (activeBlas && activeBlas->GetBuffer())
++            {
++                const auto address = static_cast<const BLASInternal*>(activeBlas)->GetAddress();
++                auto instance = MakeInstance(asInstance.Transform, address, id);
++                if (selectGroups && asInstance.Group && !asInstance.AnimatedBlas)
++                {
++                    auto& group = m_Mdlas->groups[asInstance.Group];
++                    group.incoming.push_back(instance);
++                    group.sources.push_back(asInstance.Source);
++                    auto& meshBounds = m_Mdlas->meshBounds;
++                    if (hybridRefit && meshBounds.find(address) == meshBounds.end())
++                        meshBounds.emplace(address, MeshBounds(*asInstance.Mesh));
++                }
++                else
++                    tlas->AddInstance(instance);
++                ++leafCount;
++            }
+ 
+             m_ManagedInstances.pop();
+         }
+ 
+-        m_pTlas->Build(pCmdList);
++        auto& candidates = m_Mdlas->candidates;
++        candidates.clear();
++        auto& requests = m_Mdlas->requests;
++        for (auto& pair : m_Mdlas->groups)
++        {
++            auto& group = pair.second;
++            auto& flat = group.incoming;
++            if (!selectGroups || flat.empty())
++                continue;
++            const Instance top = MakeInstance(pair.first->GetTransform(), 0, 0);
++            if (!group.signature.empty() && group.previous.size() == flat.size() &&
++                memcmp(group.previous.data(), flat.data(), flat.size() * sizeof(Instance)) == 0 &&
++                memcmp(&group.top.transform, &top.transform, sizeof(top.transform)) == 0)
++            {
++                ++requests[group.signature].repeat;
++                candidates.push_back(&group);
++                continue;
++            }
++            group.signature.clear();
++            bool translationOnly = flat.size() >= 2 && flat.size() <= 64;
++            for (size_t row = 0; row < 3; ++row)
++                for (size_t col = 0; col < 3; ++col)
++                    translationOnly &= top.transform.matrix[row][col] == (row == col ? 1.f : 0.f);
++            if (!translationOnly)
++            {
++                for (const auto& leaf : flat) tlas->AddInstance(leaf);
++                continue;
++            }
++            auto& relative = group.relative;
++            relative = flat;
++            for (size_t i = 0; i < relative.size(); ++i)
++            {
++                auto& leaf = relative[i];
++                if (const auto* source = group.sources[i])
++                {
++                    const auto* manager = AnimationComponentMgr::Get();
++                    auto* animation = manager ? source->GetComponent<AnimationComponent>(manager) : nullptr;
++                    const Mat4 localMatrix = animation ? animation->GetLocalTransform() : source->GetRtLocalTransform();
++                    const auto world = MakeInstance(pair.first->GetTransform() * localMatrix, 0, 0);
++                    if (memcmp(&world.transform, &leaf.transform, sizeof(leaf.transform)) == 0)
++                    {
++                        leaf.transform = MakeInstance(localMatrix, 0, 0).transform;
++                        continue;
++                    }
++                }
++                for (size_t row = 0; row < 3; ++row)
++                {
++                    float& translation = leaf.transform.matrix[row][3];
++                    float world = translation;
++                    translation -= top.transform.matrix[row][3];
++                    translationOnly &= translation + top.transform.matrix[row][3] == world;
++                }
++            }
++            if (!translationOnly)
++            {
++                for (const auto& leaf : flat) tlas->AddInstance(leaf);
++                continue;
++            }
++            if (hybridRefit)
++            {
++                group.localBounds = {};
++                float childArea = 0;
++                for (const auto& leaf : relative)
++                {
++                    const auto child = m_Mdlas->meshBounds.at(leaf.accelerationStructureReference).Transform(leaf.transform);
++                    group.localBounds.Include(child);
++                    childArea += child.ProjectedArea();
++                }
++                const float area = group.localBounds.ProjectedArea();
++                const float savedLeaves = static_cast<float>(relative.size() - 1);
++                group.minimumDistanceSquared =
++                    std::isfinite(area) && area > 0 && area <= 1.75f * childArea
++                        ? 96.f * area / savedLeaves
++                        : std::numeric_limits<float>::infinity();
++            }
++            std::sort(relative.begin(), relative.end(), [](const Instance& a, const Instance& b) {
++                return memcmp(&a, &b, sizeof(Instance)) < 0;
++            });
++            group.signature.assign(reinterpret_cast<const char*>(relative.data()), relative.size() * sizeof(Instance));
++            group.top = top;
++            group.previous = flat;
++            ++requests[group.signature].repeat;
++            candidates.push_back(&group);
++        }
++        std::optional<GPUScopedProfileCapture> buildTimer;
++        uint32_t packed = 0;
++        uint32_t packedLeaves = 0;
++        const auto camera = GetScene()->GetSceneInfo().CameraInfo.CameraPos;
++        for (auto* candidate : candidates)
++        {
++            auto top = candidate->top;
++            const auto& transform = top.transform.matrix;
++            const float dx = transform[0][3] - camera.getX();
++            const float dz = transform[2][3] - camera.getZ();
++            auto& request = requests.at(candidate->signature);
++            const auto repetition = request.repeat;
++            bool eligible = native || (adaptive && repetition >= 4 && candidate->relative.size() >= 3 &&
++                                       (repetition >= 32 || dx * dx + dz * dz >= 24.f * 24.f));
++            if (hybridRefit && repetition >= 8 && candidate->relative.size() >= 3 &&
++                std::isfinite(candidate->minimumDistanceSquared))
++            {
++                const std::array<float, 3> eye{camera.getX(), camera.getY(), camera.getZ()};
++                float distanceSquared = 0;
++                for (size_t axis = 0; axis < eye.size(); ++axis)
++                {
++                    const float localEye = eye[axis] - transform[axis][3];
++                    const float outside = (std::max)({candidate->localBounds.lower[axis] - localEye, 0.f,
++                                                      localEye - candidate->localBounds.upper[axis]});
++                    distanceSquared += outside * outside;
++                }
++                // A successfully packed group uses the exit threshold on the next frame.
++                const bool wasPacked = m_Mdlas->frame > 0 && candidate->lastPackedFrame == m_Mdlas->frame;
++                const float minimumDistance = 92.f * (wasPacked ? 0.8f : 1.f);
++                eligible = distanceSquared >= (std::max)(minimumDistance * minimumDistance,
++                                                          candidate->minimumDistanceSquared);
++            }
++            if (eligible && !request.resolved)
++            {
++                request.resolved = true;
++                request.address = m_Mdlas->GetOrBuild(candidate->signature, candidate->relative, pCmdList, buildTimer);
++            }
++            else if (eligible && request.address)
++                ++m_Mdlas->placementHits;
++
++            if (eligible && request.address)
++            {
++                top.accelerationStructureReference = request.address;
++                top.flags = 0;
++                tlas->AddInstance(top);
++                if (hybridRefit)
++                    candidate->lastPackedFrame = m_Mdlas->frame + 1;
++                ++packed;
++                packedLeaves += static_cast<uint32_t>(candidate->relative.size());
++            }
++            else
++            {
++                for (const auto& leaf : candidate->incoming)
++                    tlas->AddInstance(leaf);
++            }
++        }
++        buildTimer.reset();
++        const bool changed = (m_Mdlas->previousPacked == 0) != (packed == 0);
++        ++m_Mdlas->frame;
++        if (m_Mdlas->frame % 90 == 0 || changed)
++        {
++            uint64_t mdlasBytes = 0;
++            for (const auto& entry : m_Mdlas->entries)
++                mdlasBytes += entry.second->resultBytes;
++            if (selectGroups)
++                CAUDRON_LOG_INFO(L"MDLAS cache frame=%llu requested=%zu hits=%llu placement_hits=%llu misses=%llu builds=%llu recycled=%llu evictions=%llu blocked=%llu allocated_bytes=%llu budget_bytes=%llu retired=%zu packed_leaves=%u",
++                                m_Mdlas->frame, requests.size(), m_Mdlas->hits, m_Mdlas->placementHits, m_Mdlas->misses, m_Mdlas->builds,
++                                m_Mdlas->recycled, m_Mdlas->evictions, m_Mdlas->blocked, m_Mdlas->allocated,
++                                m_Mdlas->budget, m_Mdlas->retired.size(), packedLeaves);
++            CAUDRON_LOG_INFO(L"RT layout=%S frame=%llu BLAS leaves=%u TLAS instances=%u MDLAS instances=%u cached=%zu MDLAS_result_bytes=%llu TLAS_reserved_bytes=%llu",
++                            mode.c_str(), m_Mdlas->frame, leafCount, leafCount - packedLeaves + packed,
++                            packed, m_Mdlas->entries.size(), mdlasBytes, tlas->ResultBytes());
++        }
++        m_Mdlas->previousPacked = packed;
++        // A recycled address can retain the same TLAS instance bytes while its bounds change.
++        if (selectGroups && m_Mdlas->rebuilt)
++            tlas->RequireRebuild();
++        if (changed)
++        {
++            GPUScopedProfileCapture transition(pCmdList, L"RT layout transition");
++            tlas->Build(pCmdList);
++        }
++        else
++            tlas->Build(pCmdList);
+     }
+ 
+ } // namespace cauldron
+diff --git a/Kits/Cauldron2/framework/render/vk/rtresources_vk.h b/Kits/Cauldron2/framework/render/vk/rtresources_vk.h
+index 020d457..5251cde 100644
+--- a/Kits/Cauldron2/framework/render/vk/rtresources_vk.h
++++ b/Kits/Cauldron2/framework/render/vk/rtresources_vk.h
+@@ -27,10 +27,17 @@
+ #include "../rtresources.h"
+ 
+ #include <vulkan/vulkan.h>
++#include <memory>
++#include <string_view>
+ 
+ namespace cauldron
+ {
+ 
++    inline bool LayoutMayTraceMdlas(std::string_view layout)
++    {
++        return layout == "native" || layout == "adaptive" || layout == "hybrid-refit" || layout == "switch";
++    }
++
+     class Mesh;
+     class Buffer;
+ 
+@@ -40,6 +47,7 @@ namespace cauldron
+         void Build(cauldron::CommandList* pCmdList) override;
+         void InitBufferResources() override;
+         void AddGeometry(const Mesh* pMesh, const std::vector<VertexBufferInformation>& vertexPositions) override;
++        VkDeviceAddress GetAddress() const { return m_Address; }
+ 
+     private:
+         friend class BLAS;
+@@ -54,6 +62,9 @@ namespace cauldron
+ 
+         VkAccelerationStructureBuildGeometryInfoKHR           m_VKRTAccelStructInputs = {};
+         VkAccelerationStructureKHR                            m_VKBLAS                = VK_NULL_HANDLE;
++        VkDeviceAddress                                       m_Address               = 0;
++        bool                                                  m_AllowRefit            = false;
++        uint32_t                                              m_BuildCount            = 0;
+     };
+ 
+     class TLASInternal final : public TLAS
+@@ -62,28 +73,44 @@ namespace cauldron
+         void Reset() { m_VKInstances.clear(); };
+         void Build(cauldron::CommandList* pCmdList)            override;
+         void AddInstance(const BLAS* pBlas, const Mat4& transform, const uint32_t instanceID) override;
++        void AddInstance(VkAccelerationStructureInstanceKHR instance) { m_VKInstances.push_back(instance); }
++        void RequireRebuild() { m_ForceRebuild = true; }
+         const VkAccelerationStructureKHR& GetHandle() const { return m_VKTLAS; };
++        bool IsBuilt() const { return m_Built; }
++        uint64_t ResultBytes() const { return m_ResultBytes; }
+ 
+     private:
+         friend class TLAS;
+         TLASInternal();
+         virtual ~TLASInternal();
++        void Reserve(uint32_t count);
+ 
+     private:
+         std::vector<VkAccelerationStructureInstanceKHR> m_VKInstances     = {};
++        std::vector<VkAccelerationStructureInstanceKHR> m_PreviousInstances;
+         VkAccelerationStructureKHR                      m_VKTLAS          = VK_NULL_HANDLE;
+         Buffer*                                         m_pInstanceBuffer = nullptr;
++        bool                                            m_Built = false;
++        bool                                            m_ForceRebuild = false;
++        uint32_t                                        m_Capacity = 0;
++        uint64_t                                        m_ResultBytes = 0;
++        const VkBuildAccelerationStructureFlagsKHR      m_BuildFlags;
+     };
+ 
+     class ASManagerInternal final : public ASManager
+     {
+     public:
+         void Update(cauldron::CommandList* pCmdList) override;
++        void InvalidateGroupingCache() override;
+ 
+     private:
+         friend class ASManager;
+         ASManagerInternal();
+         virtual ~ASManagerInternal();
++        struct MdlasCache;
++        std::unique_ptr<MdlasCache> m_Mdlas;
++        std::unique_ptr<TLAS> m_ClassicTlas;
++        std::unique_ptr<TLAS> m_SwitchPackedTlas;
+ 
+     };
+ 
+diff --git a/Kits/Cauldron2/framework/render/vk/swapchain_vk.cpp b/Kits/Cauldron2/framework/render/vk/swapchain_vk.cpp
+index c074061..dd57521 100644
+--- a/Kits/Cauldron2/framework/render/vk/swapchain_vk.cpp
++++ b/Kits/Cauldron2/framework/render/vk/swapchain_vk.cpp
+@@ -690,7 +690,30 @@ namespace cauldron
+         void* pData = nullptr;
+         res = vmaMapMemory(pDevice->GetVmaAllocator(), allocation, &pData);
+         CauldronAssert(ASSERT_ERROR, res == VK_SUCCESS, L"Unable to map buffer for dumping swapchain");
+-        stbi_write_jpg(WStringToString(filePath.c_str()).c_str(), (int)swapchainImageInfo.extent.width, (int)swapchainImageInfo.extent.height, 4, pData, 100);
++        vmaInvalidateAllocation(pDevice->GetVmaAllocator(), allocation, 0, VK_WHOLE_SIZE);
++        VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++        VkSubresourceLayout linear{};
++        vkGetImageSubresourceLayout(pDevice->VKDevice(), image, &subresource, &linear);
++        const auto format = swapchainImageInfo.format;
++        const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
++        const auto width = swapchainImageInfo.extent.width;
++        const auto height = swapchainImageInfo.extent.height;
++        const auto* src = static_cast<const uint8_t*>(pData) + linear.offset;
++        std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
++        for (uint32_t y = 0; y < height; ++y)
++            for (uint32_t x = 0; x < width; ++x)
++            {
++                const auto* pixel = src + y * linear.rowPitch + 4 * x;
++                auto* out = rgb.data() + (static_cast<size_t>(y) * width + x) * 3;
++                out[0] = pixel[bgra ? 2 : 0];
++                out[1] = pixel[1];
++                out[2] = pixel[bgra ? 0 : 2];
++            }
++        const auto fileName = WStringToString(filePath.c_str());
++        if (filePath.extension() == L".png")
++            stbi_write_png(fileName.c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), static_cast<int>(3 * width));
++        else
++            stbi_write_jpg(fileName.c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), 100);
+         vmaUnmapMemory(pDevice->GetVmaAllocator(), allocation);
+ 
+         // Destroy resources
+diff --git a/Kits/Cauldron2/framework/shaders/lightingcommon.h b/Kits/Cauldron2/framework/shaders/lightingcommon.h
+index eae81a2..a66f93e 100644
+--- a/Kits/Cauldron2/framework/shaders/lightingcommon.h
++++ b/Kits/Cauldron2/framework/shaders/lightingcommon.h
+@@ -28,12 +28,16 @@ struct LightingCBData
+ {
+     mutable float IBLFactor = 1.0f;
+     mutable float SpecularIBLFactor = 1.0f;
++    uint32_t ShadowSampleFrame = 0;
++    uint32_t ShadowHistoryValid = 0;
+ };
+ #else
+ cbuffer LightingCBData : register(IBL_INDEX)
+ {
+     float IBLFactor : packoffset(c0.x);
+     float SpecularIBLFactor : packoffset(c0.y);
++    uint ShadowSampleFrame : packoffset(c0.z);
++    uint ShadowHistoryValid : packoffset(c0.w);
+ }
+ 
+ // Calculation of the lighting contribution from an optional Image Based Light source.
+@@ -78,11 +82,54 @@ float3 PBRLighting(in PBRPixelInfo pixelInfo, Texture2D ShadowMapTextures[MAX_SH
+     float3 viewVec = normalize(SceneInfo.CameraInfo.CameraPos.xyz - pixelInfo.pixelWorldPos.xyz);
+ 
+     float3 color = float3(0.f, 0.f, 0.f);
++#if RT_SHADOW_MASK
++    bool usedDirectionalMask = false;
++#endif
+ 
+     // Accumulate contribution from punctual lights
+     for (int i = 0; i < LightInfo.LightCount; ++i)
+     {
+         float shadowFactor;
++#if RT_LIGHTING
++        if (LightInfo.LightInfo[i].Type == 0)
++        {
++#if RT_SHADOW_MASK
++            if (usedDirectionalMask
++#if RT_CLASSIFIER_INLINE && !RT_SHADOW_CUSTOM
++                || RequiresShadowRays(pixelInfo.pixelCoordinates.xy)
++#endif
++            )
++            {
++                shadowFactor = RayTracedDirectionalShadowBudget(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
++                    LightInfo.LightInfo[i].DirectionRange.xyz, RT_SHADOW_SECONDARY_RAYS);
++#if RT_CLASSIFIER_INLINE
++                usedDirectionalMask = true;
++#endif
++            }
++            else
++            {
++#if RT_SHADOW_DENOISER
++#if RT_SHADOW_CUSTOM == 4
++                shadowFactor = f16tof32(DenoisedShadow[pixelInfo.pixelCoordinates.xy] & 0xffffu);
++#else
++                shadowFactor = DenoisedShadow[pixelInfo.pixelCoordinates.xy].x;
++#endif
++#if RT_SHADOW_CUSTOM == 3 && RT_SHADOW_SURVEY
++                if (shadowFactor >= 2.0f)
++                    shadowFactor -= 2.0f;
++#endif
++#else
++                shadowFactor = ReadShadowMask(pixelInfo.pixelCoordinates.xy);
++#endif
++                usedDirectionalMask = true;
++            }
++#else
++            shadowFactor = RayTracedDirectionalShadow(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
++                                                       LightInfo.LightInfo[i].DirectionRange.xyz);
++#endif
++        }
++        else
++#endif
+         if (pixelInfo.pixelCoordinates.z)
+             // Use screenSpaceShadowTexture, stored at index 0
+             shadowFactor = CalcShadows(pixelInfo.pixelCoordinates.xy, ShadowMapTextures[0]);
+diff --git a/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.cpp b/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.cpp
+index f3b61c8..1a7693c 100644
+--- a/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.cpp
++++ b/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.cpp
+@@ -32,6 +32,21 @@
+ #include "../../framework/core/uimanager.h"
+ #include "../../framework/shaders/surfacerendercommon.h"
+ #include "../../framework/render/rasterview.h"
++#include "../../framework/render/device.h"
++#include "../../framework/render/dynamicresourcepool.h"
++#include "../../framework/render/profiler.h"
++#if defined(_VK)
++#include "legacy_vk/shadow_denoiser.h"
++#include "../../framework/core/components/cameracomponent.h"
++#include "../../framework/core/components/lightcomponent.h"
++#include "../../framework/render/vk/commandlist_vk.h"
++#include "../../framework/render/vk/device_vk.h"
++#include "../../framework/render/vk/gpuresource_vk.h"
++#include "../../framework/render/vk/pipelinedesc_vk.h"
++#include "../../framework/render/vk/rtresources_vk.h"
++#include <Windows.h>
++#include <array>
++#endif
+ 
+ using namespace cauldron;
+ using namespace std::experimental;
+@@ -39,13 +54,598 @@ using namespace std::experimental;
+ constexpr uint32_t g_NumThreadX = 8;
+ constexpr uint32_t g_NumThreadY = 8;
+ 
+-void LightingRenderModule::Init(const json&)
++#if defined(_VK)
++#include "reflectionmaterials_vk.h"
++#include "reflectionfilter_vk.h"
++#include "reflectionqueues_vk.h"
++
++struct LightingRenderModule::VkShadowSurvey
+ {
++    static constexpr VkDeviceSize bytes = 2 * sizeof(uint32_t);
++    const Buffer* counters = nullptr;
++    PipelineObject* pipeline = nullptr;
++    VkBuffer readback = VK_NULL_HANDLE;
++    VmaAllocation allocation = nullptr;
++    VmaAllocationInfo info{};
++    const uint32_t target;
++    bool recorded = false;
++
++    explicit VkShadowSurvey(uint32_t frame) : target(frame)
++    {
++        BufferDesc desc{};
++        desc.Type = BufferType::Data;
++        desc.Flags = ResourceFlags::AllowUnorderedAccess;
++        desc.Name = L"Shadow classifier ray survey";
++        desc.Stride = sizeof(uint32_t);
++        desc.Size = static_cast<uint32_t>(bytes);
++        counters = GetDynamicResourcePool()->CreateBuffer(&desc, ResourceState::CopyDest);
++        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        buffer.size = bytes;
++        buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        VmaAllocationCreateInfo memory{};
++        memory.usage = VMA_MEMORY_USAGE_AUTO;
++        memory.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
++        const auto status = vmaCreateBuffer(GetDevice()->GetImpl()->GetVmaAllocator(), &buffer, &memory,
++                                            &readback, &allocation, &info);
++        CauldronAssert(ASSERT_CRITICAL, status == VK_SUCCESS && info.pMappedData, L"Cannot allocate shadow survey readback");
++    }
++
++    ~VkShadowSurvey()
++    {
++        auto allocator = GetDevice()->GetImpl()->GetVmaAllocator();
++        if (recorded)
++        {
++            GetDevice()->FlushAllCommandQueues();
++            if (vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS)
++            {
++                uint32_t counts[2]{};
++                memcpy(counts, info.pMappedData, sizeof(counts));
++                CAUDRON_LOG_INFO(L"Shadow ray survey frame=%u eligible=%u emitted=%u avoided=%u first directional light",
++                                 target, counts[0], counts[1], counts[0] - counts[1]);
++            }
++        }
++        if (allocation)
++            vmaDestroyBuffer(allocator, readback, allocation);
++        delete pipeline;
++    }
++
++    void Execute(CommandList* commands, ParameterSet* sets, uint32_t groupsX, uint32_t groupsY)
++    {
++        if (recorded || GetFramework()->GetBenchmarkSimulationFrame() != target)
++            return;
++        GPUScopedProfileCapture marker(commands, L"FidelityFX shadow ray survey");
++        auto* resource = counters->GetResource();
++        const auto buffer = resource->GetImpl()->GetBuffer();
++        const auto cmd = commands->GetImpl()->VKCmdBuffer();
++        vkCmdFillBuffer(cmd, buffer, 0, bytes, 0);
++        auto write = Barrier::Transition(resource, ResourceState::CopyDest, ResourceState::UnorderedAccess);
++        ResourceBarrier(commands, 1, &write);
++        sets->Bind(commands, pipeline);
++        SetPipelineState(commands, pipeline);
++        Dispatch(commands, groupsX, groupsY, 1);
++        auto copy = Barrier::Transition(resource, ResourceState::UnorderedAccess, ResourceState::CopySource);
++        ResourceBarrier(commands, 1, &copy);
++        const VkBufferCopy region{0, 0, bytes};
++        vkCmdCopyBuffer(cmd, buffer, readback, 1, &region);
++        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
++        recorded = true;
++    }
++};
++
++struct LightingRenderModule::VkReflectionHierarchy
++{
++    static constexpr uint32_t mipCount = 6;
++    RootSignature* root = nullptr;
++    PipelineObject* reduce = nullptr;
++    const Texture* texture = nullptr;
++    std::array<ParameterSet*, mipCount> parameters{};
++
++    explicit VkReflectionHierarchy(const Texture* source)
++    {
++        const auto& res = GetFramework()->GetResolutionInfo();
++        const auto desc = TextureDesc::Tex2D(L"FidelityFX reflection depth hierarchy", ResourceFormat::R32_FLOAT,
++            res.RenderWidth / 2, res.RenderHeight / 2, 1, mipCount, ResourceFlags::AllowUnorderedAccess);
++        const auto read = ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource;
++        texture = GetDynamicResourcePool()->CreateTexture(&desc, read,
++            [](TextureDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
++                resized.Width = w / 2;
++                resized.Height = h / 2;
++            });
++        RootSignatureDesc signature;
++        signature.AddTextureSRVSet(0, ShaderBindStage::Compute, 1);
++        signature.AddTextureUAVSet(0, ShaderBindStage::Compute, 1);
++        root = RootSignature::CreateRootSignature(L"FidelityFX reflection hierarchy bindings", signature);
++        DefineList defines;
++        defines.emplace(L"INVERTED_DEPTH", GetConfig()->InvertedDepth ? L"1" : L"0");
++        auto shader = ShaderBuildDesc::Compute(L"fidelityfx_depth_pyramid.hlsl", L"MainCS", ShaderModel::SM6_0, &defines);
++        PipelineDesc pipeline;
++        pipeline.SetRootSignature(root);
++        pipeline.AddShaderDesc(shader);
++        reduce = PipelineObject::CreatePipelineObject(L"FidelityFX reflection hierarchy", pipeline);
++        for (uint32_t mip = 0; mip < mipCount; ++mip)
++        {
++            parameters[mip] = ParameterSet::CreateParameterSet(root);
++            parameters[mip]->SetTextureSRV(mip ? texture : source, ViewDimension::Texture2D, 0,
++                                          mip ? static_cast<int32_t>(mip - 1) : 0);
++            parameters[mip]->SetTextureUAV(texture, ViewDimension::Texture2D, 0, mip);
++        }
++    }
++
++    ~VkReflectionHierarchy()
++    {
++        for (auto* set : parameters)
++            delete set;
++        delete reduce;
++        delete root;
++    }
++
++    void Execute(CommandList* commands, uint32_t w, uint32_t h)
++    {
++        GPUScopedProfileCapture marker(commands, L"FidelityFX reflection depth hierarchy");
++        const auto read = ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource;
++        const auto write = ResourceState::UnorderedAccess;
++        for (uint32_t mip = 0; mip < mipCount; ++mip)
++        {
++            auto begin = Barrier::Transition(texture->GetResource(), read, write, mip);
++            ResourceBarrier(commands, 1, &begin);
++            parameters[mip]->Bind(commands, reduce);
++            SetPipelineState(commands, reduce);
++            Dispatch(commands, DivideRoundingUp(w >> (mip + 1), 8u), DivideRoundingUp(h >> (mip + 1), 8u), 1);
++            auto end = Barrier::Transition(texture->GetResource(), write, read, mip);
++            ResourceBarrier(commands, 1, &end);
++        }
++    }
++};
++
++struct LightingRenderModule::VkShadowDenoiser
++{
++    HMODULE library = nullptr;
++    legacy_vk::CreateShadowDenoiser create = nullptr;
++    legacy_vk::DestroyShadowDenoiser destroy = nullptr;
++    legacy_vk::DispatchShadowDenoiser dispatch = nullptr;
++    legacy_vk::DispatchProfiledShadowDenoiser dispatchProfiled = nullptr;
++    legacy_vk::CreateShadowClassifier createClassifier = nullptr;
++    legacy_vk::DestroyShadowClassifier destroyClassifier = nullptr;
++    legacy_vk::DispatchShadowClassifier dispatchClassifier = nullptr;
++    void* context = nullptr;
++    void* classifier = nullptr;
++    PipelineObject* trace = nullptr;
++    PipelineObject* buildDispatch = nullptr;
++    PipelineObject* traceVisibility = nullptr;
++    PipelineObject* reconstruct = nullptr;
++    const Texture* hitMask = nullptr;
++    const Texture* motion = nullptr;
++    const Texture* output = nullptr;
++    const Texture* activeMask = nullptr;
++    const Texture* visibility = nullptr;
++    std::array<const Texture*, 2> history{};
++    const Buffer* tiles = nullptr;
++    const Buffer* tileCount = nullptr;
++    const Buffer* dispatchArgs = nullptr;
++    bool useDenoiser = false;
++    bool useClassifier = false;
++    uint32_t frame = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t historyWidth = 0;
++    uint32_t historyHeight = 0;
++    uint32_t historyIndex = 0;
++    uint32_t historyResetFrame = 0;
++
++    ~VkShadowDenoiser()
++    {
++        delete trace;
++        delete buildDispatch;
++        delete traceVisibility;
++        delete reconstruct;
++        if (classifier)
++            destroyClassifier(classifier);
++        if (context)
++            destroy(context);
++        if (library)
++            FreeLibrary(library);
++    }
++
++    void Init(bool denoise, bool classify, bool classifyInline, int custom, bool compact)
++    {
++        useDenoiser = denoise;
++        useClassifier = classify;
++        if (useDenoiser || useClassifier)
++        {
++            library = LoadLibraryExW(L"CauldronFidelityFXShadowVulkan.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
++            CauldronAssert(ASSERT_CRITICAL, library, L"Missing CauldronFidelityFXShadowVulkan.dll");
++        }
++        if (useDenoiser)
++        {
++            create = reinterpret_cast<legacy_vk::CreateShadowDenoiser>(GetProcAddress(library, "CauldronCreateShadowDenoiser"));
++            destroy = reinterpret_cast<legacy_vk::DestroyShadowDenoiser>(GetProcAddress(library, "CauldronDestroyShadowDenoiser"));
++            dispatch = reinterpret_cast<legacy_vk::DispatchShadowDenoiser>(GetProcAddress(library, "CauldronDispatchShadowDenoiser"));
++            dispatchProfiled = reinterpret_cast<legacy_vk::DispatchProfiledShadowDenoiser>(
++                GetProcAddress(library, "CauldronDispatchProfiledShadowDenoiser"));
++            CauldronAssert(ASSERT_CRITICAL, create && destroy && dispatch, L"Invalid FidelityFX shadow denoiser bridge");
++        }
++        if (useClassifier)
++        {
++            createClassifier = reinterpret_cast<legacy_vk::CreateShadowClassifier>(GetProcAddress(library, "CauldronCreateShadowClassifier"));
++            destroyClassifier = reinterpret_cast<legacy_vk::DestroyShadowClassifier>(GetProcAddress(library, "CauldronDestroyShadowClassifier"));
++            dispatchClassifier = reinterpret_cast<legacy_vk::DispatchShadowClassifier>(GetProcAddress(library, "CauldronDispatchShadowClassifier"));
++            CauldronAssert(ASSERT_CRITICAL, createClassifier && destroyClassifier && dispatchClassifier, L"Invalid FidelityFX shadow classifier bridge");
++        }
++
++        const auto makeTexture = [](const wchar_t* name, ResourceFormat format, uint32_t tileX, uint32_t tileY) {
++            const auto& res = GetFramework()->GetResolutionInfo();
++            auto desc = TextureDesc::Tex2D(name, format, DivideRoundingUp(res.RenderWidth, tileX),
++                DivideRoundingUp(res.RenderHeight, tileY), 1, 1, ResourceFlags::AllowUnorderedAccess);
++            const auto resize = tileX == 8 ? +[](TextureDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
++                resized.Width = DivideRoundingUp(w, 8u);
++                resized.Height = DivideRoundingUp(h, 4u);
++            } : +[](TextureDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
++                resized.Width = w;
++                resized.Height = h;
++            };
++            return GetDynamicResourcePool()->CreateTexture(&desc,
++                ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource, resize);
++        };
++        if (!custom || classify)
++            hitMask = makeTexture(L"FidelityFX tile hit mask", ResourceFormat::R32_UINT, 8, 4);
++        if (classifyInline)
++            activeMask = makeTexture(L"FidelityFX active shadow pixels", ResourceFormat::R32_UINT, 8, 4);
++        if (useDenoiser)
++        {
++            output = makeTexture(L"FidelityFX denoised shadows", ResourceFormat::RGBA8_UNORM, 1, 1);
++            motion = GetFramework()->GetRenderTexture(L"GBufferMotionVectorRT");
++            CauldronAssert(ASSERT_CRITICAL, motion != nullptr, L"Missing G-buffer motion vectors for shadow denoising");
++        }
++        if (custom)
++        {
++            visibility = makeTexture(L"Multisample shadow visibility",
++                compact ? ResourceFormat::R16_FLOAT : ResourceFormat::R32_FLOAT, 1, 1);
++            if (custom == 4)
++            {
++                history[0] = makeTexture(L"Shadow history 0", ResourceFormat::R32_UINT, 1, 1);
++                history[1] = makeTexture(L"Shadow history 1", ResourceFormat::R32_UINT, 1, 1);
++                output = history[0];
++                motion = GetFramework()->GetRenderTexture(L"GBufferMotionVectorRT");
++                CauldronAssert(ASSERT_CRITICAL, motion != nullptr, L"Missing motion vectors for temporal shadow reconstruction");
++            }
++            else
++                output = custom == 1 ? visibility
++                    : makeTexture(L"Reconstructed shadow visibility", ResourceFormat::R32_FLOAT, 1, 1);
++        }
++        if (useClassifier)
++        {
++            BufferDesc desc{};
++            desc.Type = BufferType::Data;
++            desc.Flags = ResourceFlags::AllowUnorderedAccess;
++            desc.Name = L"FidelityFX shadow classifier tile count";
++            desc.Stride = sizeof(uint32_t);
++            desc.Size = 3 * sizeof(uint32_t);
++            tileCount = GetDynamicResourcePool()->CreateBuffer(&desc, ResourceState::CopyDest);
++            desc.Name = L"FidelityFX shadow classifier indirect arguments";
++            desc.Flags = ResourceFlags::AllowUnorderedAccess | ResourceFlags::AllowIndirect;
++            dispatchArgs = GetDynamicResourcePool()->CreateBuffer(&desc, ResourceState::IndirectArgument);
++            desc.Flags = ResourceFlags::AllowUnorderedAccess;
++            desc.Name = L"FidelityFX shadow classifier tile list";
++            desc.Stride = 4 * sizeof(uint32_t);
++            const auto resize = +[](BufferDesc& resized, uint32_t, uint32_t, uint32_t w, uint32_t h) {
++                resized.Size = DivideRoundingUp(w, 8u) * DivideRoundingUp(h, 4u) * resized.Stride;
++            };
++            const auto& res = GetFramework()->GetResolutionInfo();
++            resize(desc, 0, 0, res.RenderWidth, res.RenderHeight);
++            tiles = GetDynamicResourcePool()->CreateBuffer(&desc, ResourceState::NonPixelShaderResource, resize);
++        }
++    }
++
++    static legacy_vk::Image ImageResource(const Texture* texture)
++    {
++        auto* resource = texture->GetResource()->GetImpl();
++        return {resource->GetImage(), resource->GetImageCreateInfo()};
++    }
++
++    void Classify(CommandList* commands, const Texture* normals, const Texture* sceneDepth)
++    {
++        GPUScopedProfileCapture marker(commands, L"FidelityFX Shadow Classifier dispatch");
++        const LightComponent* sun = nullptr;
++        for (const auto* component : LightComponentMgr::Get()->GetComponentList())
++        {
++            const auto* light = static_cast<const LightComponent*>(component);
++            if (component->GetOwner()->IsActive() && light->GetType() == LightType::Directional)
++            {
++                sun = light;
++                break;
++            }
++        }
++        CauldronAssert(ASSERT_CRITICAL, sun && sun->GetCascadesCount() > 0 && sun->GetCascadesCount() <= 4,
++            L"FidelityFX classifier requires 1–4 cascades on the first directional light");
++        const auto buffer = [](const Buffer* entry) -> legacy_vk::Buffer {
++            auto* resource = entry->GetResource()->GetImpl();
++            return {resource->GetBuffer(), resource->GetBufferCreateInfo(), entry->GetDesc().Stride};
++        };
++        legacy_vk::ClassifierFrame data{};
++        data.commandBuffer = commands->GetImpl()->VKCmdBuffer();
++        data.depth = ImageResource(sceneDepth);
++        data.normals = ImageResource(normals);
++        data.hitMask = ImageResource(hitMask);
++        data.tiles = buffer(tiles);
++        data.tileCount = buffer(tileCount);
++        data.cascadeCount = static_cast<uint32_t>(sun->GetCascadesCount());
++        const auto direction = -sun->GetDirection();
++        memcpy(data.lightDirection, math::toFloatPtr(direction), sizeof(data.lightDirection));
++        memcpy(data.lightView, &sun->GetView(), sizeof(data.lightView));
++        memcpy(data.inverseLightView, &sun->GetInverseView(), sizeof(data.inverseLightView));
++        memcpy(data.viewToWorld, &GetScene()->GetCurrentCamera()->GetInverseViewProjection(), sizeof(data.viewToWorld));
++        auto* maps = GetFramework()->GetShadowMapResourcePool();
++        for (uint32_t i = 0; i < data.cascadeCount; ++i)
++        {
++            data.cascades[i] = ImageResource(maps->GetRenderTarget(sun->GetShadowMapIndex(i)));
++            // The matrix maps to atlas UV coordinates. The classifier uses texelFetch.
++            const auto extent = data.cascades[i].createInfo.extent;
++            CauldronAssert(ASSERT_CRITICAL, extent.width == extent.height &&
++                (i == 0 || extent.width == data.cascades[0].createInfo.extent.width),
++                L"FidelityFX shadow cascades require equal square shadow atlas extents");
++            data.cascadeSize = static_cast<float>(extent.width);
++            const Vec4 uv = maps->GetTransformation(sun->GetShadowMapRect(i));
++            const Mat4 transform = Mat4::translation(Vec3(uv.getZ(), uv.getW(), 0.f)) *
++                                   Mat4::scale(Vec3(uv.getX(), uv.getY(), 1.f)) * sun->GetShadowProjection(i);
++            const Vec4 scale(transform.getCol0().getX(), transform.getCol1().getY(), transform.getCol2().getZ(), 1.f);
++            const Vec4 offset(transform.getCol3().getX(), transform.getCol3().getY(), transform.getCol3().getZ(), 0.f);
++            memcpy(data.cascadeScale[i], math::toFloatPtr(scale), sizeof(scale));
++            memcpy(data.cascadeOffset[i], math::toFloatPtr(offset), sizeof(offset));
++        }
++        const uint32_t offsets[] = {0, 4, 8};
++        const uint32_t values[] = {0, 1, 1};
++        WriteBufferImmediate(commands, tileCount->GetResource(), 3, offsets, values);
++        auto toWrite = ResourceState::UnorderedAccess;
++        auto toRead = ResourceState::NonPixelShaderResource;
++        Barrier begin[] = {Barrier::Transition(tiles->GetResource(), toRead, toWrite),
++                           Barrier::Transition(tileCount->GetResource(), ResourceState::CopyDest, toWrite)};
++        ResourceBarrier(commands, 2, begin);
++        const auto error = dispatchClassifier(classifier, data);
++        CauldronAssert(ASSERT_CRITICAL, error == 0, L"FidelityFX shadow classifier dispatch failed (0x%x)", error);
++        Barrier finish[] = {Barrier::Transition(tiles->GetResource(), toWrite, toRead),
++                            Barrier::Transition(tileCount->GetResource(), toWrite, toRead),
++                            Barrier::UAV(hitMask->GetResource())};
++        ResourceBarrier(commands, 3, finish);
++    }
++
++    void Reconstruct(CommandList* commands, ParameterSet* parameters, uint32_t w, uint32_t h)
++    {
++        const auto dispatchPass = [&](const wchar_t* name, PipelineObject* pipeline, const Texture* target) {
++            GPUScopedProfileCapture marker(commands, name);
++            const auto read = ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource;
++            const auto write = ResourceState::UnorderedAccess;
++            auto begin = Barrier::Transition(target->GetResource(), read, write);
++            ResourceBarrier(commands, 1, &begin);
++            parameters->Bind(commands, pipeline);
++            SetPipelineState(commands, pipeline);
++            Dispatch(commands, DivideRoundingUp(w, 8u), DivideRoundingUp(h, 8u), 1);
++            auto ready = Barrier::Transition(target->GetResource(), write, read);
++            ResourceBarrier(commands, 1, &ready);
++        };
++        dispatchPass(L"Multisample shadow ray queries", traceVisibility, visibility);
++        if (reconstruct)
++            dispatchPass(L"Custom shadow reconstruction", reconstruct, output);
++    }
++
++    bool PrepareHistory(ParameterSet* parameters, uint32_t w, uint32_t h, uint32_t simulationFrame)
++    {
++        if (!history[0])
++            return false;
++        const bool valid = historyWidth == w && historyHeight == h &&
++            (historyResetFrame == 0 || simulationFrame != historyResetFrame);
++        if (historyResetFrame && simulationFrame == historyResetFrame)
++            CAUDRON_LOG_INFO(L"Shadow temporal history reset at simulation frame %u", simulationFrame);
++        historyWidth = w;
++        historyHeight = h;
++        output = history[historyIndex];
++        historyIndex ^= 1u;
++        parameters->SetTextureSRV(history[historyIndex], ViewDimension::Texture2D, 15 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++        parameters->SetTextureSRV(output, ViewDimension::Texture2D, 8 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++        parameters->SetTextureUAV(output, ViewDimension::Texture2D, 6);
++        return valid;
++    }
++
++    void Execute(CommandList* commands, ParameterSet* parameters, const Texture* normals, const Texture* sceneDepth, uint32_t w, uint32_t h)
++    {
++        if (traceVisibility && !useClassifier)
++        {
++            Reconstruct(commands, parameters, w, h);
++            return;
++        }
++        if (width != w || height != h)
++        {
++            if (context || classifier)
++            {
++                GetDevice()->FlushAllCommandQueues();
++                if (context) destroy(context);
++                if (classifier) destroyClassifier(classifier);
++            }
++            auto* device = GetDevice()->GetImpl();
++            if (useDenoiser)
++            {
++                const auto error = create(device->VKDevice(), device->VKPhysicalDevice(), w, h, GetConfig()->InvertedDepth, &context);
++                CauldronAssert(ASSERT_CRITICAL, error == 0, L"FidelityFX shadow denoiser context failed (0x%x)", error);
++            }
++            if (useClassifier)
++            {
++                const auto error = createClassifier(device->VKDevice(), device->VKPhysicalDevice(), w, h, GetConfig()->InvertedDepth, &classifier);
++                CauldronAssert(ASSERT_CRITICAL, error == 0, L"FidelityFX shadow classifier context failed (0x%x)", error);
++            }
++            width = w;
++            height = h;
++            frame = 0;
++        }
++
++        const auto read = ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource;
++        constexpr auto write = ResourceState::UnorderedAccess;
++        auto hitWrite = Barrier::Transition(hitMask->GetResource(), read, write);
++        ResourceBarrier(commands, 1, &hitWrite);
++        if (useDenoiser)
++        {
++            auto outputWrite = Barrier::Transition(output->GetResource(), read, write);
++            ResourceBarrier(commands, 1, &outputWrite);
++        }
++        if (useClassifier)
++        {
++            Classify(commands, normals, sceneDepth);
++            GPUScopedProfileCapture marker(commands, L"FidelityFX classifier indirect arguments");
++            auto argsWrite = Barrier::Transition(dispatchArgs->GetResource(), ResourceState::IndirectArgument, write);
++            ResourceBarrier(commands, 1, &argsWrite);
++            parameters->Bind(commands, buildDispatch);
++            SetPipelineState(commands, buildDispatch);
++            Dispatch(commands, 1, 1, 1);
++            auto argsRead = Barrier::Transition(dispatchArgs->GetResource(), write, ResourceState::IndirectArgument);
++            ResourceBarrier(commands, 1, &argsRead);
++        }
++        {
++            GPUScopedProfileCapture marker(commands, activeMask ? L"FidelityFX classifier tile scatter" : L"FidelityFX shadow mask ray queries");
++            if (activeMask)
++            {
++                auto clearState = Barrier::Transition(activeMask->GetResource(), read, ResourceState::CopyDest);
++                ResourceBarrier(commands, 1, &clearState);
++                const VkClearColorValue zero{};
++                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++                vkCmdClearColorImage(commands->GetImpl()->VKCmdBuffer(), activeMask->GetResource()->GetImpl()->GetImage(),
++                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
++                auto scatterState = Barrier::Transition(activeMask->GetResource(), ResourceState::CopyDest, write);
++                ResourceBarrier(commands, 1, &scatterState);
++            }
++            parameters->Bind(commands, trace);
++            SetPipelineState(commands, trace);
++            if (useClassifier)
++                vkCmdDispatchIndirect(commands->GetImpl()->VKCmdBuffer(), dispatchArgs->GetResource()->GetImpl()->GetBuffer(), 0);
++            else
++                Dispatch(commands, DivideRoundingUp(w, 8u), DivideRoundingUp(h, 4u), 1);
++            if (activeMask)
++            {
++                auto activeRead = Barrier::Transition(activeMask->GetResource(), write, read);
++                ResourceBarrier(commands, 1, &activeRead);
++            }
++        }
++        auto hitRead = Barrier::Transition(hitMask->GetResource(), write, read);
++        ResourceBarrier(commands, 1, &hitRead);
++        if (useClassifier)
++        {
++            auto reset = Barrier::Transition(tileCount->GetResource(), ResourceState::NonPixelShaderResource, ResourceState::CopyDest);
++            ResourceBarrier(commands, 1, &reset);
++        }
++        if (!useDenoiser)
++        {
++            if (traceVisibility)
++                Reconstruct(commands, parameters, w, h);
++            return;
++        }
++        legacy_vk::ShadowFrame data{commands->GetImpl()->VKCmdBuffer(), ImageResource(hitMask), ImageResource(sceneDepth),
++                                   ImageResource(motion), ImageResource(normals), ImageResource(output)};
++        auto* camera = GetScene()->GetCurrentCamera();
++        const auto& inverseViewProjection = camera->GetInverseViewProjection();
++        const auto reprojection = camera->GetPreviousViewProjection() * inverseViewProjection;
++        const auto eye = camera->GetCameraPos();
++        memcpy(data.eye, math::toFloatPtr(eye), sizeof(data.eye));
++        memcpy(data.projectionInverse, &camera->GetInverseProjection(), sizeof(data.projectionInverse));
++        memcpy(data.reprojection, &reprojection, sizeof(data.reprojection));
++        memcpy(data.viewProjectionInverse, &inverseViewProjection, sizeof(data.viewProjectionInverse));
++        data.frame = frame++;
++        {
++            GPUScopedProfileCapture marker(commands, L"FidelityFX Shadow Denoiser dispatch");
++            struct Timings
++            {
++                CommandList* commands;
++                ProfileCapture capture{};
++            } timings{commands};
++            const auto callback = +[](void* payload, const char* label) {
++                auto& timing = *static_cast<Timings*>(payload);
++                if (label)
++                {
++                    wchar_t wide[64]{};
++                    MultiByteToWideChar(CP_UTF8, 0, label, -1, wide, static_cast<int>(std::size(wide)));
++                    timing.capture = GetProfiler()->BeginGPU(timing.commands, wide);
++                }
++                else
++                {
++                    GetProfiler()->EndGPU(timing.commands, timing.capture);
++                }
++            };
++            const auto error = dispatchProfiled && GetConfig()->EnableBenchmark
++                ? dispatchProfiled(context, data, callback, &timings) : dispatch(context, data);
++            CauldronAssert(ASSERT_CRITICAL, error == 0, L"FidelityFX shadow denoiser dispatch failed (0x%x)", error);
++        }
++        auto ready = Barrier::Transition(output->GetResource(), write, read);
++        ResourceBarrier(commands, 1, &ready);
++    }
++};
++#endif
++
++void LightingRenderModule::Init([[maybe_unused]] const json& initData)
++{
++#if defined(_VK)
++    m_RayTracedShadows = initData.is_object() && initData.value("RayTracedShadows", false) &&
++                        GetConfig()->BuildRayTracingAccelerationStructure && GetDevice()->FeatureSupported(DeviceFeature::RT_1_1);
++    const bool denoise = m_RayTracedShadows && initData.value("FidelityFXShadowDenoiser", false);
++    const int custom = m_RayTracedShadows && !denoise
++        ? std::clamp(initData.value("FidelityFXCustomShadowDenoiser", 0), 0, 4) : 0;
++    const bool compact = custom == 3 && initData.value("FidelityFXShadowCompactVisibility", false);
++    if (compact)
++    {
++        VkFormatProperties3 storage{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
++        VkFormatProperties2 format{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &storage};
++        vkGetPhysicalDeviceFormatProperties2(GetDevice()->GetImpl()->VKPhysicalDevice(), VK_FORMAT_R16_SFLOAT, &format);
++        const auto required = VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
++            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
++        CauldronAssert(ASSERT_CRITICAL, (storage.optimalTilingFeatures & required) == required,
++            L"R16 shadow visibility requires sampled and formatless storage image support");
++    }
++    const bool classify = m_RayTracedShadows && initData.value("FidelityFXShadowClassifier", false);
++    const bool classifyInline = classify && !denoise && initData.value("FidelityFXShadowClassifierInline", false);
++    const bool rawMask = m_RayTracedShadows && initData.value("FidelityFXRawShadowMask", false);
++    if (m_RayTracedShadows && GetConfig()->EnableBenchmark)
++    {
++        const auto surveyFrame = initData.value("FidelityFXShadowSurveyFrame", 0u);
++        if (surveyFrame)
++            m_pShadowSurvey = new VkShadowSurvey(surveyFrame);
++    }
++    if (denoise || classify || rawMask || custom)
++    {
++        m_pShadowDenoiser = new VkShadowDenoiser;
++        m_pShadowDenoiser->Init(denoise, classify, classifyInline, custom, compact);
++        if (GetConfig()->EnableBenchmark)
++            m_pShadowDenoiser->historyResetFrame = initData.value("FidelityFXShadowHistoryResetFrame", 0u);
++    }
++#endif
+     // Init resources
+     m_pDiffuseTexture = GetFramework()->GetRenderTexture(L"GBufferAlbedoRT");
+     m_pNormalTexture = GetFramework()->GetRenderTexture(L"GBufferNormalRT");
+     m_pAoRoughnessMetallicTexture = GetFramework()->GetRenderTexture(L"GBufferAoRoughnessMetallicRT");
+     m_pDepthTexture = GetFramework()->GetRenderTexture(L"GBufferDepth");
++#if defined(_VK)
++    const auto reflectionMode = initData.value("FidelityFXReflectionMode", std::string("legacy"));
++    const bool reflectionAdaptiveScreen = reflectionMode == "adaptive-screen";
++    const bool reflectionFused = reflectionAdaptiveScreen || reflectionMode == "fused" || reflectionMode == "selective" ||
++        reflectionMode == "short-march" || reflectionMode == "filtered-fused";
++    const bool reflectionTiles2D = reflectionMode == "filtered-2d" || reflectionMode == "filtered-guarded" ||
++        reflectionMode == "filtered-fused";
++    const bool reflectionFiltered = reflectionMode == "filtered" || reflectionTiles2D;
++    const bool reflectionHybrid = reflectionMode == "hybrid" || reflectionMode == "queued" ||
++        reflectionMode == "guarded" || reflectionFiltered || reflectionFused;
++    const bool reflectionQueued = reflectionMode == "queued-direct" || reflectionMode == "queued" ||
++        reflectionMode == "guarded" || reflectionFiltered || reflectionFused;
++    const auto reflectionSamples = std::clamp(initData.value("FidelityFXReflectionSamples", 1), 1, 32);
++    if (m_RayTracedShadows && initData.value("ReflectionRange", 160) > 0 && reflectionMode != "legacy")
++        m_pReflectionMaterials = new VkReflectionMaterials;
++    if (m_pReflectionMaterials && reflectionQueued)
++    {
++        m_pReflectionQueues = new VkReflectionQueues(reflectionHybrid, reflectionFused, reflectionAdaptiveScreen, reflectionSamples,
++            GetConfig()->EnableBenchmark ? initData.value("FidelityFXReflectionSurveyFrame", 0u) : 0u);
++        if (reflectionFiltered)
++            m_pReflectionQueues->filter = std::make_unique<VkReflectionFilter>(
++                StringToWString(initData.value("FidelityFXReflectionDenoiserBridge", std::string{})),
++                m_pNormalTexture, reflectionTiles2D);
++    }
++    if (m_RayTracedShadows && !reflectionAdaptiveScreen &&
++        (initData.value("FidelityFXHybridReflections", false) || reflectionHybrid))
++        m_pReflectionHierarchy = new VkReflectionHierarchy(m_pDepthTexture);
++#endif
+ 
+     // Root Signature
+     RootSignatureDesc signatureDesc;
+@@ -60,7 +660,61 @@ void LightingRenderModule::Init(const json&)
+     signatureDesc.AddTextureSRVSet(5, ShaderBindStage::Compute, 1); // irradianceCube
+     signatureDesc.AddTextureSRVSet(6, ShaderBindStage::Compute, 1); // prefilteredCube
+     signatureDesc.AddTextureSRVSet(7, ShaderBindStage::Compute, MAX_SHADOW_MAP_TEXTURES_COUNT); // shadow maps
++    if (m_RayTracedShadows)
++        signatureDesc.AddRTAccelerationStructureSet(7 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
+     signatureDesc.AddTextureUAVSet(0, ShaderBindStage::Compute, 1);  // ColorTarget output
++#if defined(_VK)
++    if (m_pShadowSurvey)
++        signatureDesc.AddBufferUAVSet(4, ShaderBindStage::Compute, 1);
++    if (m_pReflectionHierarchy)
++        signatureDesc.AddTextureSRVSet(11 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++    if (m_pReflectionMaterials)
++    {
++        signatureDesc.AddBufferSRVSet(VkReflectionMaterials::meshSlot, ShaderBindStage::Compute, 1);
++        signatureDesc.AddBufferSRVSet(VkReflectionMaterials::surfaceSlot, ShaderBindStage::Compute, 1);
++        signatureDesc.AddTextureSRVSet(VkReflectionMaterials::textureSlot, ShaderBindStage::Compute, VkReflectionMaterials::textureCapacity);
++        SamplerDesc materialSampler;
++        materialSampler.Filter = FilterFunc::MinMagMipLinear;
++        materialSampler.AddressU = AddressMode::Wrap;
++        materialSampler.AddressV = AddressMode::Wrap;
++        signatureDesc.AddStaticSamplers(5, ShaderBindStage::Compute, 1, &materialSampler);
++    }
++    if (m_pReflectionQueues)
++        m_pReflectionQueues->AddBindings(signatureDesc);
++    if (m_pShadowDenoiser)
++    {
++        signatureDesc.AddTextureSRVSet(8 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++        if (m_pShadowDenoiser->hitMask)
++            signatureDesc.AddTextureUAVSet(1, ShaderBindStage::Compute, 1);
++        if (classify)
++        {
++            signatureDesc.AddBufferUAVSet(2, ShaderBindStage::Compute, 1);
++            signatureDesc.AddBufferSRVSet(9 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++            signatureDesc.AddBufferSRVSet(10 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++        }
++        if (classifyInline)
++        {
++            signatureDesc.AddTextureSRVSet(12 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++            signatureDesc.AddTextureUAVSet(3, ShaderBindStage::Compute, 1);
++        }
++        if (custom)
++        {
++            signatureDesc.AddTextureUAVSet(5, ShaderBindStage::Compute, 1);
++            if (classifyInline)
++                signatureDesc.AddTextureSRVSet(13 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++            if (custom > 1)
++            {
++                signatureDesc.AddTextureSRVSet(14 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++                signatureDesc.AddTextureUAVSet(6, ShaderBindStage::Compute, 1);
++            }
++            if (custom == 4)
++            {
++                signatureDesc.AddTextureSRVSet(15 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++                signatureDesc.AddTextureSRVSet(16 + MAX_SHADOW_MAP_TEXTURES_COUNT, ShaderBindStage::Compute, 1);
++            }
++        }
++    }
++#endif
+ 
+     SamplerDesc pointSampler; // default is enough
+     pointSampler.Filter = FilterFunc::MinMagMipPoint;
+@@ -112,16 +766,169 @@ void LightingRenderModule::Init(const json&)
+     psoDesc.SetRootSignature(m_pRootSignature);
+ 
+     DefineList defineList;
++#if defined(_VK)
++    const auto makeShadowDefines = [&defineList] {
++        auto shadowDefines = defineList;
++        shadowDefines.erase(L"RT_REFLECTION_WORLD");
++        shadowDefines.erase(L"RT_REFLECTION_QUEUES");
++        shadowDefines.erase(L"RT_HYBRID_REFLECTIONS");
++        return shadowDefines;
++    };
++#endif
+     defineList.emplace(L"NUM_THREAD_X", std::to_wstring(g_NumThreadX));
+     defineList.emplace(L"NUM_THREAD_Y", std::to_wstring(g_NumThreadY));
+     defineList.emplace(L"DEF_SSAO", std::to_wstring(1));
++    if (m_RayTracedShadows)
++    {
++        defineList.emplace(L"RT_LIGHTING", L"1");
++        const int shadowRays = std::clamp(initData.value("ShadowRays", 1), custom ? 1 : 0, custom == 3 ? 40 : 48);
++        defineList.emplace(L"RT_SHADOW_RAYS", std::to_wstring(shadowRays));
++        defineList.emplace(L"RT_SHADOW_SECONDARY_RAYS", std::to_wstring(std::clamp(
++            initData.value("SecondaryShadowRays", shadowRays), 0, 48)));
++        defineList.emplace(L"RT_REFLECTION_RANGE", std::to_wstring(std::clamp(initData.value("ReflectionRange", 160), 0, 512)));
++        defineList.emplace(L"RT_TLAS_REGISTER", L"t" + std::to_wstring(7 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++#if defined(_VK)
++        psoDesc.GetImpl()->m_AllowMdlas = true;
++        const auto& layout = GetConfig()->RayTracingLayout;
++        if (LayoutMayTraceMdlas(layout) && GetDevice()->GetImpl()->SupportsMdlas())
++            defineList.emplace(L"RT_COMPLETE_TRIANGLE_RAY_QUERY", L"1");
++        if (m_pReflectionMaterials)
++        {
++            defineList.emplace(L"RT_REFLECTION_WORLD", L"1");
++            defineList.emplace(L"RT_REFLECTION_SAMPLES", std::to_wstring(reflectionSamples));
++            defineList.emplace(L"RT_REFLECTION_MESH_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::meshSlot));
++            defineList.emplace(L"RT_REFLECTION_SURFACE_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::surfaceSlot));
++            defineList.emplace(L"RT_REFLECTION_TEXTURE_SLOT", L"t" + std::to_wstring(VkReflectionMaterials::textureSlot));
++        }
++        if (m_pReflectionQueues)
++        {
++            defineList.emplace(L"RT_REFLECTION_QUEUES", L"1");
++            defineList.emplace(L"RT_REFLECTION_RESULT_SLOT", L"t" + std::to_wstring(VkReflectionQueues::resultSlot));
++            if (m_pReflectionQueues->surveyFrame) defineList.emplace(L"RT_REFLECTION_SURVEY", L"1");
++            if (reflectionMode == "guarded" || reflectionMode == "filtered-guarded" ||
++                reflectionMode == "filtered-fused" || reflectionMode == "selective")
++                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
++            if (reflectionMode == "selective") defineList.emplace(L"RT_REFLECTION_SELECTIVE", L"1");
++            if (reflectionMode == "short-march")
++            {
++                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
++                defineList.emplace(L"RT_REFLECTION_MARCH_LIMIT", L"12");
++            }
++            if (reflectionAdaptiveScreen)
++            {
++                defineList.emplace(L"RT_REFLECTION_STRICT", L"1");
++                defineList.emplace(L"RT_REFLECTION_ADAPTIVE_SCREEN", L"1");
++            }
++            if (m_pReflectionQueues->filter)
++            {
++                defineList.emplace(L"RT_REFLECTION_DENOISE", L"1");
++                defineList.emplace(L"RT_REFLECTION_TILE_HEADER", m_pReflectionQueues->filter->tiles2D ? L"1" : L"0");
++            }
++            if (reflectionFused) defineList.emplace(L"RT_REFLECTION_FUSED", L"1");
++            if (initData.value("FidelityFXReflectionAnimateSamples", false))
++                defineList.emplace(L"RT_REFLECTION_ANIMATED_SAMPLES", L"1");
++        }
++        if (m_pShadowSurvey)
++            defineList.emplace(L"RT_SHADOW_SURVEY", L"1");
++        if (m_pReflectionHierarchy || (m_pReflectionQueues && reflectionAdaptiveScreen))
++        {
++            defineList.emplace(L"RT_HYBRID_REFLECTIONS", L"1");
++            defineList.emplace(L"RT_HIERARCHY_REGISTER", L"t" + std::to_wstring(11 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++            defineList.emplace(L"RT_INVERTED_DEPTH", GetConfig()->InvertedDepth ? L"1" : L"0");
++        }
++        if (m_pShadowDenoiser)
++        {
++            defineList.emplace(L"RT_SHADOW_MASK", L"1");
++            if (initData.value("FidelityFXShadowCenterRay", false))
++                defineList.emplace(L"RT_SHADOW_CENTER_RAY", L"1");
++            if (denoise || custom)
++                defineList.emplace(L"RT_SHADOW_DENOISER", L"1");
++            if (classify)
++            {
++                defineList.emplace(L"RT_SHADOW_CLASSIFIER", L"1");
++                defineList.emplace(L"RT_TILE_LIST", L"t" + std::to_wstring(9 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++                defineList.emplace(L"RT_TILE_COUNT", L"t" + std::to_wstring(10 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++            }
++            if (classifyInline)
++            {
++                defineList.emplace(L"RT_CLASSIFIER_INLINE", L"1");
++                defineList.emplace(L"RT_CLASSIFIER_GUARD",
++                    std::to_wstring(std::clamp(initData.value("FidelityFXShadowClassifierGuard", 0), 0, 2)));
++                defineList.emplace(L"RT_ACTIVE_MASK", L"t" + std::to_wstring(12 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++            }
++            defineList.emplace(L"RT_DENOISED_REGISTER", L"t" + std::to_wstring(8 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++            const auto buildShadowPipeline = [&](const wchar_t* entry, const wchar_t* label) {
++                PipelineDesc shadowDesc;
++                shadowDesc.SetRootSignature(m_pRootSignature);
++                shadowDesc.GetImpl()->m_AllowMdlas = true;
++                auto shadowDefines = makeShadowDefines();
++                auto shader = ShaderBuildDesc::Compute(L"lighting.hlsl", entry, ShaderModel::SM6_5, &shadowDefines);
++                shadowDesc.AddShaderDesc(shader);
++                return PipelineObject::CreatePipelineObject(label, shadowDesc);
++            };
++            if (custom)
++            {
++                defineList.emplace(L"RT_SHADOW_CUSTOM", std::to_wstring(custom));
++                if (compact)
++                    defineList.emplace(L"RT_SHADOW_COMPACT", L"1");
++                if (custom == 3)
++                {
++                    defineList.emplace(L"RT_SHADOW_REFINE_RADIUS", std::to_wstring(
++                        std::clamp(initData.value("FidelityFXShadowRefineRadius", 1), 1, 3)));
++                    if (classifyInline && initData.value("FidelityFXShadowRecheckClassified", false))
++                        defineList.emplace(L"RT_SHADOW_RECHECK_CLASSIFIED", L"1");
++                }
++                defineList.emplace(L"RT_CLASSIFIED_HIT_REGISTER", L"t" + std::to_wstring(13 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++                defineList.emplace(L"RT_SHADOW_VISIBILITY_REGISTER", L"t" + std::to_wstring(14 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++                if (custom == 4)
++                {
++                    defineList.emplace(L"RT_SHADOW_HISTORY_REGISTER", L"t" + std::to_wstring(15 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++                    defineList.emplace(L"RT_SHADOW_MOTION_REGISTER", L"t" + std::to_wstring(16 + MAX_SHADOW_MAP_TEXTURES_COUNT));
++                }
++                m_pShadowDenoiser->traceVisibility = buildShadowPipeline(L"TraceShadowVisibilityCS", L"Trace multisample visibility");
++                if (custom > 1)
++                    m_pShadowDenoiser->reconstruct = buildShadowPipeline(L"ReconstructShadowVisibilityCS", L"Reconstruct multisample visibility");
++            }
++            if (!custom || classify)
++                m_pShadowDenoiser->trace = buildShadowPipeline(classifyInline ? L"ScatterShadowTilesCS" : L"TraceShadowMaskCS", L"FidelityFX shadow mask trace");
++            if (classify)
++            {
++                PipelineDesc dispatchDesc;
++                dispatchDesc.SetRootSignature(m_pRootSignature);
++                auto shadowDefines = makeShadowDefines();
++                auto dispatchShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"BuildShadowDispatchCS", ShaderModel::SM6_5, &shadowDefines);
++                dispatchDesc.AddShaderDesc(dispatchShader);
++                m_pShadowDenoiser->buildDispatch = PipelineObject::CreatePipelineObject(L"FidelityFX prepare shadow dispatch", dispatchDesc);
++            }
++        }
++#endif
++    }
+ 
+     // Setup the shaders to build on the pipeline object
++#if defined(_VK)
++    if (m_pShadowSurvey)
++    {
++        PipelineDesc surveyDesc;
++        surveyDesc.SetRootSignature(m_pRootSignature);
++        auto shadowDefines = makeShadowDefines();
++        auto surveyShader = ShaderBuildDesc::Compute(L"lighting.hlsl", L"CountShadowRaysCS", ShaderModel::SM6_5, &shadowDefines);
++        surveyDesc.AddShaderDesc(surveyShader);
++        m_pShadowSurvey->pipeline = PipelineObject::CreatePipelineObject(L"FidelityFX shadow ray survey", surveyDesc);
++    }
++#endif
+     std::wstring shaderPath = L"lighting.hlsl";
+-    ShaderBuildDesc computeDesc = ShaderBuildDesc::Compute(shaderPath.c_str(), L"MainCS", ShaderModel::SM6_0, &defineList);
++    ShaderBuildDesc computeDesc = ShaderBuildDesc::Compute(shaderPath.c_str(), L"MainCS",
++        m_RayTracedShadows ? ShaderModel::SM6_5 : ShaderModel::SM6_0, &defineList);
+     psoDesc.AddShaderDesc(computeDesc);
+ 
++#if defined(_VK)
++    std::vector<const wchar_t*> reflectionShaderOptions{L"-enable-16bit-types"};
++    m_pPipelineObj = PipelineObject::CreatePipelineObject(L"LightingRenderModule_PipelineObj", psoDesc,
++        m_pReflectionMaterials ? &reflectionShaderOptions : nullptr);
++    if (m_pReflectionQueues) m_pReflectionQueues->Build(defineList, m_pRootSignature);
++#else
+     m_pPipelineObj = PipelineObject::CreatePipelineObject(L"LightingRenderModule_PipelineObj", psoDesc);
++#endif
+ 
+ 
+     // Create parameter set to bind constant buffer and texture
+@@ -138,6 +945,47 @@ void LightingRenderModule::Init(const json&)
+     m_pParameters->SetTextureSRV(m_pDepthTexture,               ViewDimension::Texture2D, 3);
+ 
+     m_pParameters->SetTextureUAV(m_pRenderTarget,               ViewDimension::Texture2D, 0);
++#if defined(_VK)
++    if (m_pShadowSurvey)
++        m_pParameters->SetBufferUAV(m_pShadowSurvey->counters, 4);
++    if (m_pReflectionHierarchy)
++        m_pParameters->SetTextureSRV(m_pReflectionHierarchy->texture, ViewDimension::Texture2D, 11 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++    if (m_pReflectionQueues) m_pReflectionQueues->Bind(m_pParameters);
++    if (m_pShadowDenoiser)
++    {
++        m_pParameters->SetTextureSRV(denoise || custom ? m_pShadowDenoiser->output : m_pShadowDenoiser->hitMask,
++                                    ViewDimension::Texture2D, 8 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++        if (m_pShadowDenoiser->hitMask)
++            m_pParameters->SetTextureUAV(m_pShadowDenoiser->hitMask, ViewDimension::Texture2D, 1);
++        if (classify)
++        {
++            m_pParameters->SetBufferUAV(m_pShadowDenoiser->dispatchArgs, 2);
++            m_pParameters->SetBufferSRV(m_pShadowDenoiser->tiles, 9 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++            m_pParameters->SetBufferSRV(m_pShadowDenoiser->tileCount, 10 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++        }
++        if (classifyInline)
++        {
++            m_pParameters->SetTextureSRV(m_pShadowDenoiser->activeMask, ViewDimension::Texture2D, 12 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++            m_pParameters->SetTextureUAV(m_pShadowDenoiser->activeMask, ViewDimension::Texture2D, 3);
++        }
++        if (custom)
++        {
++            m_pParameters->SetTextureUAV(m_pShadowDenoiser->visibility, ViewDimension::Texture2D, 5);
++            if (classifyInline)
++                m_pParameters->SetTextureSRV(m_pShadowDenoiser->hitMask, ViewDimension::Texture2D, 13 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++            if (custom > 1)
++            {
++                m_pParameters->SetTextureSRV(m_pShadowDenoiser->visibility, ViewDimension::Texture2D, 14 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++                m_pParameters->SetTextureUAV(m_pShadowDenoiser->output, ViewDimension::Texture2D, 6);
++            }
++            if (custom == 4)
++            {
++                m_pParameters->SetTextureSRV(m_pShadowDenoiser->history[1], ViewDimension::Texture2D, 15 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++                m_pParameters->SetTextureSRV(m_pShadowDenoiser->motion, ViewDimension::Texture2D, 16 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++            }
++        }
++    }
++#endif
+ 
+     ShadowMapResourcePool* pShadowMapResourcePool = GetFramework()->GetShadowMapResourcePool();
+     for (uint32_t i = 0; i < pShadowMapResourcePool->GetRenderTargetCount(); ++i)
+@@ -163,6 +1011,13 @@ void LightingRenderModule::Init(const json&)
+ 
+ LightingRenderModule::~LightingRenderModule()
+ {
++#if defined(_VK)
++    delete m_pShadowSurvey;
++    delete m_pReflectionHierarchy;
++    delete m_pReflectionQueues;
++    delete m_pReflectionMaterials;
++    delete m_pShadowDenoiser;
++#endif
+     delete m_pRootSignature;
+     delete m_pPipelineObj;
+     delete m_pParameters;
+@@ -170,6 +1025,25 @@ LightingRenderModule::~LightingRenderModule()
+ 
+ void LightingRenderModule::Execute(double, CommandList* pCmdList)
+ {
++#if defined(_VK)
++    if (m_pShadowDenoiser && GetConfig()->EnableBenchmark && GetFramework()->GetBenchmarkSimulationFrame() == 30)
++    {
++        const auto& lights = GetScene()->GetSceneLightInfo();
++        int directional = 0;
++        for (int i = 0; i < lights.LightCount; ++i)
++            directional += lights.LightInfo[i].Type == static_cast<int>(LightType::Directional);
++        CAUDRON_LOG_INFO(L"FidelityFX shadow mask lights: %d directional, %d total", directional, lights.LightCount);
++    }
++    if (m_RayTracedShadows)
++    {
++        const auto* tlas = GetScene()->GetASManager()->GetTLAS();
++        const auto* nativeTlas = static_cast<const TLASInternal*>(tlas);
++        if (!nativeTlas->IsBuilt())
++            return;
++        // Per-frame texture writes rotate the Vulkan descriptor set. Update the TLAS in that set too.
++        m_pParameters->SetAccelerationStructure(tlas, 7 + MAX_SHADOW_MAP_TEXTURES_COUNT);
++    }
++#endif
+     if(GetScene()->GetBRDFLutTexture())
+     {
+         m_pParameters->SetTextureSRV(GetScene()->GetBRDFLutTexture(), ViewDimension::Texture2D, 4);
+@@ -234,14 +1108,9 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
+     // Allocate a dynamic constant buffers and set
+     m_LightingConstantData.IBLFactor = GetScene()->GetIBLFactor();
+     m_LightingConstantData.SpecularIBLFactor = GetScene()->GetSpecularIBLFactor();
+-    BufferAddressInfo bufferInfo  = GetDynamicBufferPool()->AllocConstantBuffer(sizeof(LightingCBData), &m_LightingConstantData);
+-
+-    // Update constant buffers
+-    m_pParameters->UpdateRootConstantBuffer(&bufferInfo, 2);
+-
+-    // Bind everything
+-    m_pParameters->Bind(pCmdList, m_pPipelineObj);
+-    SetPipelineState(pCmdList, m_pPipelineObj);
++    m_LightingConstantData.ShadowSampleFrame = GetFramework()->GetBenchmarkSimulationFrame();
++    if (!GetConfig()->EnableBenchmark)
++        m_LightingConstantData.ShadowSampleFrame = static_cast<uint32_t>(GetFramework()->GetFrameID());
+ 
+     // Scale the work accordingly
+     const ResolutionInfo& resInfo = GetFramework()->GetResolutionInfo();
+@@ -258,9 +1127,33 @@ void LightingRenderModule::Execute(double, CommandList* pCmdList)
+         dispatchHeight = resInfo.UpscaleHeight;
+     }
+ 
++#if defined(_VK)
++    if (m_pShadowDenoiser)
++        m_LightingConstantData.ShadowHistoryValid = m_pShadowDenoiser->PrepareHistory(
++            m_pParameters, dispatchWidth, dispatchHeight, m_LightingConstantData.ShadowSampleFrame);
++#endif
++    BufferAddressInfo bufferInfo = GetDynamicBufferPool()->AllocConstantBuffer(sizeof(LightingCBData), &m_LightingConstantData);
++    m_pParameters->UpdateRootConstantBuffer(&bufferInfo, 2);
+     const uint32_t numGroupX = DivideRoundingUp(dispatchWidth, g_NumThreadX);
+     const uint32_t numGroupY = DivideRoundingUp(dispatchHeight, g_NumThreadY);
+-    Dispatch(pCmdList, numGroupX, numGroupY, 1);
++#if defined(_VK)
++    if (m_pReflectionHierarchy)
++        m_pReflectionHierarchy->Execute(pCmdList, dispatchWidth, dispatchHeight);
++    if (m_pReflectionMaterials)
++        m_pReflectionMaterials->Prepare(pCmdList, m_pParameters, m_pDiffuseTexture);
++    if (m_pReflectionQueues)
++        m_pReflectionQueues->Execute(pCmdList, m_pParameters, dispatchWidth, dispatchHeight);
++    if (m_pShadowDenoiser)
++        m_pShadowDenoiser->Execute(pCmdList, m_pParameters, m_pNormalTexture, m_pDepthTexture, dispatchWidth, dispatchHeight);
++    if (m_pShadowSurvey)
++        m_pShadowSurvey->Execute(pCmdList, m_pParameters, numGroupX, numGroupY);
++#endif
++    m_pParameters->Bind(pCmdList, m_pPipelineObj);
++    SetPipelineState(pCmdList, m_pPipelineObj);
++    {
++        GPUScopedProfileCapture lighting(pCmdList, m_RayTracedShadows ? L"RT lighting dispatch" : L"Raster lighting dispatch");
++        Dispatch(pCmdList, numGroupX, numGroupY, 1);
++    }
+ 
+     // Render modules expect resources coming in/going out to be in a shader read state
+     auto barrier = Barrier::Transition(m_pRenderTarget->GetResource(), ResourceState::UnorderedAccess, ResourceState::NonPixelShaderResource | ResourceState::PixelShaderResource);
+diff --git a/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.h b/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.h
+index 4dc2893..0bcb2e5 100644
+--- a/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.h
++++ b/Kits/Cauldron2/rendermodules/lighting/lightingrendermodule.h
+@@ -70,6 +70,19 @@ public:
+     void Execute(double deltaTime, cauldron::CommandList* pCmdList) override;
+ 
+ private:
++#if defined(_VK)
++    struct VkShadowDenoiser;
++    VkShadowDenoiser* m_pShadowDenoiser = nullptr;
++    struct VkReflectionHierarchy;
++    VkReflectionHierarchy* m_pReflectionHierarchy = nullptr;
++    struct VkReflectionMaterials;
++    VkReflectionMaterials* m_pReflectionMaterials = nullptr;
++    struct VkReflectionQueues;
++    VkReflectionQueues* m_pReflectionQueues = nullptr;
++    struct VkShadowSurvey;
++    VkShadowSurvey* m_pShadowSurvey = nullptr;
++#endif
++    bool m_RayTracedShadows = false;
+ 
+     cauldron::RootSignature*    m_pRootSignature                = nullptr;
+     cauldron::PipelineObject*   m_pPipelineObj                  = nullptr;
+diff --git a/Kits/Cauldron2/rendermodules/lighting/shaders/lighting.hlsl b/Kits/Cauldron2/rendermodules/lighting/shaders/lighting.hlsl
+index d6ecfd2..d99c1a1 100644
+--- a/Kits/Cauldron2/rendermodules/lighting/shaders/lighting.hlsl
++++ b/Kits/Cauldron2/rendermodules/lighting/shaders/lighting.hlsl
+@@ -77,10 +77,394 @@ float4 SamplePrefilteredCube(float3 reflection, float lod)
+     return prefilteredCube.SampleLevel(samPrefilteredCube, reflection, lod);
+ }
+ 
++#if RT_LIGHTING
++RaytracingAccelerationStructure LightingTlas : register(RT_TLAS_REGISTER);
++#if RT_HYBRID_REFLECTIONS
++Texture2D<float> ReflectionDepthHierarchy : register(RT_HIERARCHY_REGISTER);
++#define FFX_SSSR_OPTION_INVERTED_DEPTH RT_INVERTED_DEPTH
++#if RT_INVERTED_DEPTH
++#define FFX_SSSR_INVERTED_DEPTH_RANGE
++#endif
++#define f32 float
++#define g_inv_proj SceneInfo.CameraInfo.InvProjectionMatrix
++float3 InvProjectPosition(float3 position, float4x4 inverseProjection)
++{
++    const float4 view = mul(inverseProjection,
++        float4(position.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), position.z, 1));
++    return view.xyz / view.w;
++}
++float FFX_SSSR_LoadDepth(int2 position, int mip)
++{
++    uint width, height, levels;
++    if (mip == 0)
++    {
++        DepthTexture.GetDimensions(width, height);
++        return DepthTexture.Load(int3(clamp(position, 0, int2(width, height) - 1), 0)).x;
++    }
++    ReflectionDepthHierarchy.GetDimensions(mip - 1, width, height, levels);
++    return ReflectionDepthHierarchy.Load(int3(clamp(position, 0, int2(width, height) - 1), mip - 1));
++}
++float3 FFX_SSSR_LoadWorldSpaceNormal(int2 position)
++{
++    return DeCompressNormals(NormalTexture[position].xyz);
++}
++#include "ffx_sssr_intersect.h"
++#include "sample_ggx_vndf.h"
++#undef g_inv_proj
++#undef f32
++
++float3 ProjectReflectionPosition(float4 clip)
++{
++    const float3 ndc = clip.xyz / clip.w;
++    return float3(ndc.xy * float2(0.5f, -0.5f) + 0.5f, ndc.z);
++}
++
++bool TraceScreenReflection(RayDesc ray, uint2 renderSize, out uint2 hitPixel)
++{
++    hitPixel = 0;
++    const float4 origin = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(ray.Origin, 1));
++    const float4 step = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(ray.Origin + ray.Direction, 1));
++    if (origin.w <= 0.0f || step.w <= 0.0f)
++        return false;
++    const float3 p = ProjectReflectionPosition(origin);
++    const float3 d = ProjectReflectionPosition(step) - p;
++    bool valid;
++    uint iterations;
++#if defined(RT_REFLECTION_MARCH_LIMIT)
++    const uint limit = RT_REFLECTION_MARCH_LIMIT;
++#else
++    const uint limit = 48;
++#endif
++    const float3 hit = FFX_SSSR_HierarchicalRaymarch(p, d, true, renderSize, 0, 0, limit, valid, iterations);
++    if (!valid || iterations >= limit || any(hit.xy < 0.0f) || any(hit.xy >= 1.0f))
++        return false;
++#if RT_REFLECTION_STRICT
++    const float thickness = 0.16f;
++#else
++    const float thickness = 0.4f;
++#endif
++#if RT_REFLECTION_STRICT
++    if (any(hit.xy < 0.015f) || any(hit.xy > 0.985f))
++        return false;
++#endif
++    if (FFX_SSSR_ValidateHit(hit, p.xy, ray.Direction, renderSize, thickness) < 0.9f)
++        return false;
++    hitPixel = uint2(hit.xy * renderSize);
++    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
++        float4(hit.xy * float2(2.f, -2.f) + float2(-1.f, 1.f), DepthTexture[hitPixel].x, 1));
++    const float3 delta = world.xyz / world.w - ray.Origin;
++    const float alongRay = dot(delta, ray.Direction);
++    return alongRay > ray.TMin && alongRay < ray.TMax &&
++           length(delta - alongRay * ray.Direction) <= thickness &&
++           BaseColorAlphaTexture[hitPixel].a > 0.0f;
++}
++#endif
++#if RT_SHADOW_CLASSIFIER
++StructuredBuffer<uint4> ClassifiedTiles : register(RT_TILE_LIST);
++StructuredBuffer<uint> ClassifiedTileCount : register(RT_TILE_COUNT);
++RWStructuredBuffer<uint> ClassifiedDispatchArgs : register(u2);
++#endif
++#if RT_CLASSIFIER_INLINE
++Texture2D<uint> ClassifiedActiveMask : register(RT_ACTIVE_MASK);
++RWTexture2D<uint> ActiveMaskOutput : register(u3);
++bool RequiresShadowRays(uint2 pixel)
++{
++    const uint lane = (pixel.y & 3u) * 8 + (pixel.x & 7u);
++    return (ClassifiedActiveMask[pixel / uint2(8, 4)] & (1u << lane)) != 0u;
++}
++#endif
++#if RT_SHADOW_DENOISER
++#if RT_SHADOW_CUSTOM == 4
++Texture2D<uint> DenoisedShadow : register(RT_DENOISED_REGISTER);
++#else
++Texture2D<float4> DenoisedShadow : register(RT_DENOISED_REGISTER);
++#endif
++#elif RT_SHADOW_MASK
++Texture2D<uint> ClassifiedShadowMask : register(RT_DENOISED_REGISTER);
++float ReadShadowMask(uint2 pixel)
++{
++    const uint lane = (pixel.y & 3u) * 8 + (pixel.x & 7u);
++    return (ClassifiedShadowMask[pixel / uint2(8, 4)] & (1u << lane)) ? 0.0f : 1.0f;
++}
++#endif
++#if RT_SHADOW_MASK
++RWTexture2D<uint> ShadowTileMask : register(u1);
++#endif
++
++float TraceDirectionalShadow(float3 origin, float3 direction)
++{
++    RayDesc ray;
++    ray.Origin = origin;
++    ray.Direction = direction;
++    ray.TMin = 0.002f;
++    ray.TMax = 512.0f;
++    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> query;
++    query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
++#if RT_COMPLETE_TRIANGLE_RAY_QUERY
++    // Cauldron's Vulkan AS builder emits triangles. CullNonOpaque skips shader candidates.
++    query.Proceed();
++#else
++    while (query.Proceed()) {}
++#endif
++    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
++}
++
++float RayTracedDirectionalShadowBudget(float3 position, float3 normal, float3 towardLight, uint count)
++{
++    if (count == 0)
++        return 1.0f;
++    const float3 direction = normalize(towardLight);
++    if (dot(normal, direction) <= 0.0f)
++        return 1.0f;
++    const float3 origin = position + normal * 0.008f;
++    if (count == 1)
++        return TraceDirectionalShadow(origin, direction);
++    const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
++    const float3 tangent = normalize(cross(axis, direction));
++    const float3 bitangent = cross(direction, tangent);
++    float visibility = 0.0f;
++    [loop]
++    for (uint i = 0; i < count; ++i)
++    {
++        const float radius = 0.012f * sqrt((i + 0.5f) / count);
++        float s, c;
++        sincos(2.39996323f * i, s, c);
++        const float3 sampleDirection = normalize(direction + radius * (c * tangent + s * bitangent));
++        visibility += TraceDirectionalShadow(origin, sampleDirection);
++    }
++    return visibility / count;
++}
++
++float RayTracedDirectionalShadow(float3 position, float3 normal, float3 towardLight)
++{
++    return RayTracedDirectionalShadowBudget(position, normal, towardLight, RT_SHADOW_RAYS);
++}
++
++float3 VisibleRayReflection(float3 position, float3 normal, float smoothness, float metallic, uint2 renderSize, uint2 sourcePixel)
++{
++#if RT_REFLECTION_RANGE == 0
++    return 0.0f;
++#else
++    const float weight = saturate((smoothness - 0.62f) * 2.6f) * metallic;
++    if (weight <= 0.015f)
++        return 0.0f;
++    const float3 incident = normalize(position - SceneInfo.CameraInfo.CameraPos.xyz);
++    RayDesc ray;
++    ray.Origin = position + normal * 0.008f;
++    ray.Direction = reflect(incident, normal);
++    ray.TMin = 0.002f;
++    ray.TMax = RT_REFLECTION_RANGE;
++#if RT_HYBRID_REFLECTIONS
++    const float3 axis = abs(normal.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
++    const float3 tangent = normalize(cross(axis, normal));
++    const float3 bitangent = cross(normal, tangent);
++    const float3 view = -incident;
++    const uint hash = (sourcePixel.x * 1597334677u) ^ (sourcePixel.y * 3812015801u);
++    const float2 seed = float2(hash & 65535u, hash >> 16) / 65536.f;
++    const float alpha = max(0.005f, (1.f - smoothness) * (1.f - smoothness));
++    const float3 halfVector = SampleGGXVNDF(float3(dot(view, tangent), dot(view, bitangent), max(1e-4f, dot(view, normal))),
++        alpha, alpha, seed.x, seed.y);
++    const float3 reflected = reflect(incident, tangent * halfVector.x + bitangent * halfVector.y + normal * halfVector.z);
++    if (dot(reflected, normal) > 0.0f)
++        ray.Direction = reflected;
++    uint2 hitPixel;
++    if (TraceScreenReflection(ray, renderSize, hitPixel))
++        return BaseColorAlphaTexture[hitPixel].rgb * weight * 0.25f;
++#endif
++    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> query;
++    query.TraceRayInline(LightingTlas, RAY_FLAG_NONE, 0xff, ray);
++#if RT_COMPLETE_TRIANGLE_RAY_QUERY
++    // Cauldron's Vulkan AS builder emits triangles. CullNonOpaque skips shader candidates.
++    query.Proceed();
++#else
++    while (query.Proceed()) {}
++#endif
++    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
++        return 0.0f;
++    const float3 hit = ray.Origin + ray.Direction * query.CommittedRayT();
++    const float4 clip = mul(SceneInfo.CameraInfo.ViewProjectionMatrix, float4(hit, 1));
++    if (clip.w <= 0.0f)
++        return 0.0f;
++    const float3 ndc = clip.xyz / clip.w;
++    const float2 hitUv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
++    if (any(hitUv < 0.0f) || any(hitUv >= 1.0f))
++        return 0.0f;
++    const uint2 pixel = min(uint2(hitUv * renderSize), renderSize - 1);
++    const float rasterDepth = DepthTexture[pixel].x;
++    const float2 sampleNdc = (float2(pixel) + 0.5f) / renderSize * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
++    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix, float4(sampleNdc, rasterDepth, 1));
++    const float4 albedo = BaseColorAlphaTexture[pixel];
++    if (albedo.a == 0.0f || abs(world.w) < 1e-6f || length(world.xyz / world.w - hit) > 0.4f)
++        return 0.0f;
++    return albedo.rgb * weight * 0.25f;
++#endif
++}
++#endif
++
+ #define IBL_INDEX b2
+ #include "lightingcommon.h"
+ Texture2D ShadowMapTextures[MAX_SHADOW_MAP_TEXTURES_COUNT] : register(t7);
+ 
++#if RT_REFLECTION_WORLD
++#include "reflection_world.h"
++#endif
++#if RT_REFLECTION_QUEUES
++#include "reflection_queues.h"
++#endif
++
++#if RT_SHADOW_SURVEY
++RWStructuredBuffer<uint> ShadowRaySurvey : register(u4);
++
++[numthreads(8, 8, 1)]
++void CountShadowRaysCS(uint3 id : SV_DispatchThreadID)
++{
++    const uint2 size = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
++    uint eligible = 0;
++    uint emitted = 0;
++    if (all(id.xy < size) && BaseColorAlphaTexture[id.xy].a > 0.0f)
++    {
++        for (int light = 0; light < LightInfo.LightCount; ++light)
++        {
++            if (LightInfo.LightInfo[light].Type != 0)
++                continue;
++            const float3 normal = DeCompressNormals(NormalTexture[id.xy].xyz);
++            const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
++            const bool facing = dot(normal, direction) > 0.0f;
++#if RT_SHADOW_CUSTOM
++            eligible = facing ? 40u : 0u;
++            emitted = facing ? RT_SHADOW_RAYS : 0u;
++#else
++            eligible = facing ? RT_SHADOW_RAYS : 0u;
++            emitted = eligible;
++#endif
++#if RT_CLASSIFIER_INLINE
++            if (!RequiresShadowRays(id.xy))
++                emitted = 0u;
++#endif
++#if RT_SHADOW_CUSTOM == 3
++            if (facing && DenoisedShadow[id.xy].x >= 2.0f)
++                emitted = 40u;
++#endif
++            break;
++        }
++    }
++
++    const uint waveEligible = WaveActiveSum(eligible);
++    const uint waveEmitted = WaveActiveSum(emitted);
++    if (WaveIsFirstLane() && waveEligible > 0u)
++    {
++        InterlockedAdd(ShadowRaySurvey[0], waveEligible);
++        InterlockedAdd(ShadowRaySurvey[1], waveEmitted);
++    }
++}
++#endif
++
++#if RT_SHADOW_MASK
++#if RT_SHADOW_CLASSIFIER
++[numthreads(1, 1, 1)]
++void BuildShadowDispatchCS()
++{
++    uint lanes = ClassifiedTileCount[0];
++#if RT_CLASSIFIER_INLINE
++    lanes = (lanes + 63u) / 64u;
++#endif
++    ClassifiedDispatchArgs[0] = min(lanes, 1024u);
++    ClassifiedDispatchArgs[1] = (lanes + 1023u) / 1024u;
++    ClassifiedDispatchArgs[2] = 1u;
++}
++#if RT_CLASSIFIER_INLINE
++[numthreads(64, 1, 1)]
++void ScatterShadowTilesCS(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
++{
++    const uint index = (group.y * 1024u + group.x) * 64u + lane;
++    if (index >= ClassifiedTileCount[0])
++        return;
++    const uint4 item = ClassifiedTiles[index];
++    const uint2 tile = uint2(item.x & 0xffffu, item.x >> 16);
++#if RT_CLASSIFIER_GUARD == 2
++    uint2 dimensions;
++    ActiveMaskOutput.GetDimensions(dimensions.x, dimensions.y);
++    const int2 first = max(int2(tile) - 1, 0);
++    const int2 last = min(int2(tile) + 1, int2(dimensions) - 1);
++    for (int y = first.y; y <= last.y; ++y)
++        for (int x = first.x; x <= last.x; ++x)
++            InterlockedOr(ActiveMaskOutput[int2(x, y)], 0xffffffffu);
++#elif RT_CLASSIFIER_GUARD == 1
++    ActiveMaskOutput[tile] = 0xffffffffu;
++#else
++    ActiveMaskOutput[tile] = item.y;
++#endif
++}
++#endif
++#endif
++
++[numthreads(8, 4, 1)]
++void TraceShadowMaskCS(uint3 pixel : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint lane : SV_GroupIndex)
++{
++    const uint2 size = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
++#if RT_SHADOW_CLASSIFIER
++    const uint tileIndex = tile.y * 1024u + tile.x;
++    if (tileIndex >= ClassifiedTileCount[0])
++        return;
++    const uint4 item = ClassifiedTiles[tileIndex];
++    tile.xy = uint2(item.x & 0xffffu, item.x >> 16);
++    pixel.xy = tile.xy * uint2(8, 4) + uint2(lane & 7, lane >> 3);
++    const bool active = (item.y & (1u << lane)) != 0;
++#else
++    const bool active = true;
++#endif
++    bool occluded = false;
++    if (all(pixel.xy < size))
++    {
++        const float depth = DepthTexture[pixel.xy].x;
++        if (!active)
++            occluded = true;
++        else if (BaseColorAlphaTexture[pixel.xy].a > 0.0f)
++        {
++            for (int light = 0; light < LightInfo.LightCount; ++light)
++            {
++                if (LightInfo.LightInfo[light].Type != 0)
++                    continue;
++                const float3 normal = DeCompressNormals(NormalTexture[pixel.xy].xyz);
++                const float3 direction = normalize(LightInfo.LightInfo[light].DirectionRange.xyz);
++                if (dot(normal, direction) > 0.0f)
++                {
++                    const float2 uv = GetUV(pixel.xy, 1.0f / float2(size));
++                    const float4 world = mul(SceneInfo.CameraInfo.InvViewProjectionMatrix,
++                        float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), depth, 1));
++#if RT_SHADOW_CENTER_RAY
++                    const float visibility = RayTracedDirectionalShadow(world.xyz / world.w, normal,
++                        LightInfo.LightInfo[light].DirectionRange.xyz);
++#else
++                    const float3 axis = abs(direction.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);
++                    const float3 tangent = normalize(cross(axis, direction));
++                    const float3 bitangent = cross(direction, tangent);
++                    const uint hash = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u);
++                    const float2 samplePoint = frac(float2(hash & 65535u, hash >> 16) / 65536.0f
++                        + float(ShadowSampleFrame % 256u) * float2(0.75487766f, 0.56984029f));
++                    float s, c;
++                    sincos(6.28318531f * samplePoint.x, s, c);
++                    const float3 ray = normalize(direction + 0.012f * sqrt(samplePoint.y) * (c * tangent + s * bitangent));
++                    const float visibility = TraceDirectionalShadow(world.xyz / world.w + 0.008f * normal, ray);
++#endif
++                    occluded = visibility == 0.0f;
++                }
++                break;
++            }
++        }
++    }
++    // As in the SDK sample, one 32-thread group fits in one RDNA wave.
++    const uint occludedPixels = WaveActiveBitOr(occluded ? (1u << lane) : 0u);
++    if (lane == 0)
++#if RT_SHADOW_CLASSIFIER
++        ShadowTileMask[tile.xy] &= occludedPixels;
++#else
++        ShadowTileMask[tile.xy] = occludedPixels;
++#endif
++}
++#endif
++
++
+ 
+ //--------------------------------------------------------------------------------------
+ // Helpers
+@@ -94,11 +478,20 @@ float2 RescaleUVForUpscaler(float2 uv)
+ }
+ 
+ //--------------------------------------------------------------------------------------
++#if RT_SHADOW_CUSTOM
++#include "shadow_reconstruction.h"
++#endif
++
+ // Main function
+ //--------------------------------------------------------------------------------------
+ [numthreads(NUM_THREAD_X, NUM_THREAD_Y, 1)]
+ void MainCS(uint3 dtID : SV_DispatchThreadID)
+ {
++#if RT_LIGHTING
++    const uint2 renderSize = uint2(SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
++    if (any(dtID.xy >= renderSize))
++        return;
++#endif
+     // Will return 0-1 based on pixel pos and current resolution setting
+     float2 uv = GetUV(dtID.xy, 1.f / SceneInfo.UpscalerInfo.FullScreenScaleRatio.xy);
+ 
+@@ -123,7 +516,11 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
+     pixelInfo.pixelAoRoughnessMetallic = AoRoughnessMetallicTexture[dtID.xy].rgb;
+ 
+     // Depth
++#if RT_LIGHTING
++    float pixelDepth = DepthTexture[dtID.xy].x;
++#else
+     float pixelDepth = DepthTexture.SampleLevel(SamPointClamp, uv, 0).x;
++#endif
+ 
+     // Coordinates
+     // Used by the PBRLighting function to determine when to use the screenspace shadow texture to shade the current pixel
+@@ -141,6 +538,22 @@ void MainCS(uint3 dtID : SV_DispatchThreadID)
+     // TODO: Check this and put it in a common libary if good
+ 
+     float3 lightingColor = PBRLighting(pixelInfo, ShadowMapTextures); // Do the lighting
++#if RT_LIGHTING
++#if RT_REFLECTION_QUEUES
++    lightingColor += CompositeQueuedReflection(dtID.xy, pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
++        pixelInfo.pixelBaseColorAlpha.rgb, sqrt(pixelInfo.pixelAoRoughnessMetallic.g), pixelInfo.pixelAoRoughnessMetallic.b);
++    lightingColor = max(0.0f, lightingColor);
++#elif RT_REFLECTION_WORLD
++    lightingColor += ShadeWorldReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
++        pixelInfo.pixelBaseColorAlpha.rgb, sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
++        pixelInfo.pixelAoRoughnessMetallic.b, renderSize, dtID.xy);
++    lightingColor = max(0.0f, lightingColor);
++#else
++    lightingColor += VisibleRayReflection(pixelInfo.pixelWorldPos.xyz, pixelInfo.pixelNormal.xyz,
++                                           1.0f - sqrt(pixelInfo.pixelAoRoughnessMetallic.g),
++                                           pixelInfo.pixelAoRoughnessMetallic.b, renderSize, dtID.xy);
++#endif
++#endif
+ 
+     ColorTarget[dtID.xy] = float4(lightingColor, 1.f);
+ }
+diff --git a/Samples/Upscalers/FidelityFX_FSR/internal/fsrapirendermodule.cpp b/Samples/Upscalers/FidelityFX_FSR/internal/fsrapirendermodule.cpp
+index 08e1fb3..bf9a077 100644
+--- a/Samples/Upscalers/FidelityFX_FSR/internal/fsrapirendermodule.cpp
++++ b/Samples/Upscalers/FidelityFX_FSR/internal/fsrapirendermodule.cpp
+@@ -118,7 +118,7 @@ void QueryVersionNames(
+     versionNames.assign(queriedNames.begin(), queriedNames.end());
+ }
+ 
+-void FSRRenderModule::Init(const json&)
++void FSRRenderModule::Init([[maybe_unused]] const json& initData)
+ {
+     m_pTAARenderModule   = static_cast<TAARenderModule*>(GetFramework()->GetRenderModule("TAARenderModule"));
+     m_pTransRenderModule = static_cast<TranslucencyRenderModule*>(GetFramework()->GetRenderModule("TranslucencyRenderModule"));
+@@ -223,7 +223,18 @@ void FSRRenderModule::Init(const json&)
+     const cauldron::FIQueue* pPresentQueue = cauldron::GetDevice()->GetImpl()->GetFIPresentQueue();
+     const cauldron::FIQueue* pImageAcquireQueue = cauldron::GetDevice()->GetImpl()->GetFIImageAcquireQueue();
+ 
+-    m_FrameInterpolationAvailable = pPresentQueue->queue != VK_NULL_HANDLE && pImageAcquireQueue->queue != VK_NULL_HANDLE;
++    const bool disableFrameGeneration = initData.is_object() && initData.value("DisableFrameGeneration", false);
++    if (initData.is_object() && initData.value("NativeResolution", false))
++        m_UiUpscaleMethod = Upscaler_Native;
++    if (initData.is_object() && initData.value("FsrNativeAA", false))
++        m_CurScale = m_ScalePreset = FSRScalePreset::NativeAA;
++    if (initData.is_object() && initData.value("FsrDisableSharpening", false))
++        m_RCASSharpen = false;
++
++    m_FrameInterpolationAvailable = !disableFrameGeneration && pPresentQueue->queue != VK_NULL_HANDLE
++                                    && pImageAcquireQueue->queue != VK_NULL_HANDLE;
++    if (disableFrameGeneration)
++        CAUDRON_LOG_INFO(L"Frame Generation disabled by the Vulkan benchmark configuration.");
+     m_AsyncComputeAvailable = m_FrameInterpolationAvailable && pAsyncComputeQueue->queue != VK_NULL_HANDLE;
+ #else
+     m_FrameInterpolationAvailable = true;
+@@ -233,6 +244,7 @@ void FSRRenderModule::Init(const json&)
+     if (!m_FrameInterpolationAvailable)
+     {
+         m_FrameInterpolation = false;
++        m_EnableFrameInterpolationSwapchain = false;
+         s_uiRenderMode       = UICompositionMode::No_UI_Handling;
+         s_uiRenderModeNextFrame = UICompositionMode::No_UI_Handling;
+ 		s_uiRenderModeAtDeactivation = UICompositionMode::No_UI_Handling;
+@@ -344,8 +356,10 @@ void FSRRenderModule::EnableModule(bool enabled)
+         {
+             // Set the jitter callback to use
+             CameraJitterCallback jitterCallback = [this](Vec2& values) {
+-                // Increment jitter index for frame
+-                ++m_JitterIndex;
++                if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkFixedDelta > 0.0)
++                    m_JitterIndex = static_cast<int32_t>(GetFramework()->GetBenchmarkSimulationFrame());
++                else
++                    ++m_JitterIndex;
+ 
+                 // Update FSR jitter for built in TAA
+                 const ResolutionInfo& resInfo = GetFramework()->GetResolutionInfo();
+@@ -1687,6 +1701,8 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
+         dispatchUpscale.motionVectorScale.x = resInfo.fRenderWidth();
+         dispatchUpscale.motionVectorScale.y = resInfo.fRenderHeight();
+         dispatchUpscale.reset = m_ResetUpscale || GetScene()->GetCurrentCamera()->WasCameraReset();
++        if (GetConfig()->EnableBenchmark && GetConfig()->BenchmarkFixedDelta > 0.0)
++            dispatchUpscale.reset |= GetFramework()->GetBenchmarkSimulationFrame() <= 1;
+         dispatchUpscale.enableSharpening = m_RCASSharpen;
+         dispatchUpscale.sharpness = m_Sharpness;
+ 
+@@ -1709,10 +1725,13 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
+         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::sRGBColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB : 0;
+         dispatchUpscale.flags |= m_colorSpace == FSRColorSpace::PQColorSpace ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ : 0;
+ 
++        GPUScopedProfileCapture upscaleDispatchMarker(pCmdList, L"FSR Upscaling Dispatch");
+         ffx::ReturnCode retCode = ffx::Dispatch(m_UpscalingContext, dispatchUpscale);
+         CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching FSR upscaling failed: %d", (uint32_t)retCode);
+     }
+ 
++    if (m_FrameGenContext)
++    {
+ #pragma FFX_PRAGMA_WARNING_PUSH
+ #pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
+         ffx::DispatchDescFrameGenerationPrepareV2 dispatchFgPrep{};
+@@ -1885,75 +1904,75 @@ void FSRRenderModule::Execute(double deltaTime, CommandList* pCmdList)
+             uiConfig.flags = m_DoublebufferInSwapchain ? FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING : 0;
+             ffx::Configure(m_SwapChainContext, uiConfig);
+         }
+-    
+ 
+-    // Dispatch frame generation, if not using the callback
+-    if (m_FrameInterpolation && !m_UseCallback)
+-    {
+-        ffx::DispatchDescFrameGeneration dispatchFg{};
+-        pSwapchainBackbuffer = cauldron::GetSwapChain()->GetBackBufferRT()->GetCurrentResource();
+-            
+-        dispatchFg.numGeneratedFrames = 1;
+-
+-        // assume symmetric letterbox
+-        dispatchFg.generationRect.left = static_cast<int32_t>((resInfo.DisplayWidth - resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX) / 2);
+-        dispatchFg.generationRect.top = static_cast<int32_t>((resInfo.DisplayHeight - resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY) / 2);
+-        dispatchFg.generationRect.width = static_cast<int32_t>(resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX);
+-        dispatchFg.generationRect.height = static_cast<int32_t>(resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY);
+-        if (m_SwapChainContext)
++        // Dispatch frame generation, if not using the callback
++        if (m_FrameInterpolation && !m_UseCallback)
+         {
+-            backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PRESENT);
+-            dispatchFg.presentColor = backbuffer;
++            ffx::DispatchDescFrameGeneration dispatchFg{};
++            pSwapchainBackbuffer = cauldron::GetSwapChain()->GetBackBufferRT()->GetCurrentResource();
++
++            dispatchFg.numGeneratedFrames = 1;
++
++            // assume symmetric letterbox
++            dispatchFg.generationRect.left = static_cast<int32_t>((resInfo.DisplayWidth - resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX) / 2);
++            dispatchFg.generationRect.top = static_cast<int32_t>((resInfo.DisplayHeight - resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY) / 2);
++            dispatchFg.generationRect.width = static_cast<int32_t>(resInfo.DisplayWidth * m_LetterboxRatioX * effectiveGenRectRatioX);
++            dispatchFg.generationRect.height = static_cast<int32_t>(resInfo.DisplayHeight * m_LetterboxRatioY * effectiveGenRectRatioY);
++            if (m_SwapChainContext)
++            {
++                backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PRESENT);
++                dispatchFg.presentColor = backbuffer;
+ 
+ #if defined(_DX12)
+-            ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListDX12 queryCmdList{};
++                ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListDX12 queryCmdList{};
+ #elif defined(_VK)
+-            ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListVK queryCmdList{};
++                ffx::QueryDescFrameGenerationSwapChainInterpolationCommandListVK queryCmdList{};
+ #endif
+-            queryCmdList.pOutCommandList = &dispatchFg.commandList;
+-            retCode = ffx::Query(m_SwapChainContext, queryCmdList);
+-            CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
+-                L"ffx::Query(SwapChainContext,InterpolationCommandList) returned %d", (uint32_t)retCode);
++                queryCmdList.pOutCommandList = &dispatchFg.commandList;
++                retCode = ffx::Query(m_SwapChainContext, queryCmdList);
++                CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
++                    L"ffx::Query(SwapChainContext,InterpolationCommandList) returned %d", (uint32_t)retCode);
+ 
+ #if defined(_DX12)
+-            ffx::QueryDescFrameGenerationSwapChainInterpolationTextureDX12 queryFiTexture{};
++                ffx::QueryDescFrameGenerationSwapChainInterpolationTextureDX12 queryFiTexture{};
+ #elif defined(_VK)
+-            ffx::QueryDescFrameGenerationSwapChainInterpolationTextureVK queryFiTexture{};
++                ffx::QueryDescFrameGenerationSwapChainInterpolationTextureVK queryFiTexture{};
+ #endif
+-            queryFiTexture.pOutTexture = &dispatchFg.outputs[0];
+-            retCode = ffx::Query(m_SwapChainContext, queryFiTexture);
+-            CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
+-                L"ffx::Query(SwapChainContext,InterpolationTexture) returned %d", (uint32_t)retCode);
+-        }
+-        else
+-        {
+-            backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+-            dispatchFg.presentColor = backbuffer;
++                queryFiTexture.pOutTexture = &dispatchFg.outputs[0];
++                retCode = ffx::Query(m_SwapChainContext, queryFiTexture);
++                CauldronAssert(ASSERT_CRITICAL, retCode == ffx::ReturnCode::Ok,
++                    L"ffx::Query(SwapChainContext,InterpolationTexture) returned %d", (uint32_t)retCode);
++            }
++            else
++            {
++                backbuffer = SDKWrapper::ffxGetResourceApi(pSwapchainBackbuffer, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++                dispatchFg.presentColor = backbuffer;
+ 
+ #if defined(_VK)
+-            dispatchFg.commandList = pCmdList->GetImpl()->VKCmdBuffer();
++                dispatchFg.commandList = pCmdList->GetImpl()->VKCmdBuffer();
+ #elif defined(_DX12)
+-            dispatchFg.commandList = pCmdList->GetImpl()->DX12CmdList();
++                dispatchFg.commandList = pCmdList->GetImpl()->DX12CmdList();
+ #endif
+ 
+-            dispatchFg.outputs[0] =
+-                SDKWrapper::ffxGetResourceApi(m_pInterpolationOutput->GetResource(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+-        }
+-            
+-        dispatchFg.frameID = m_FrameID;
+-        dispatchFg.reset = m_ResetFrameInterpolation;
++                dispatchFg.outputs[0] =
++                    SDKWrapper::ffxGetResourceApi(m_pInterpolationOutput->GetResource(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++            }
+ 
+-        const cauldron::SwapChain* swapChain = cauldron::GetSwapChain();
+-        dispatchFg.backbufferTransferFunction = SDKWrapper::GetFfxApiBackbufferTransferFunction(swapChain->GetSwapChainDisplayMode());
++            dispatchFg.frameID = m_FrameID;
++            dispatchFg.reset = m_ResetFrameInterpolation;
+ 
+-        const HDRMetadata& hdrMetaData = swapChain->GetHDRMetaData();
+-        dispatchFg.minMaxLuminance[0] = hdrMetaData.MinLuminance;
+-        dispatchFg.minMaxLuminance[1] = hdrMetaData.MaxLuminance;
+-        {
+-            // Acquire lock if app dispatch frame generation directly
+-            cauldron::FGContextScopeLock lock(true);
+-            retCode = ffx::Dispatch(m_FrameGenContext, dispatchFg);
+-            CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching Frame Generation failed: %d", (uint32_t)retCode);
++            const cauldron::SwapChain* swapChain = cauldron::GetSwapChain();
++            dispatchFg.backbufferTransferFunction = SDKWrapper::GetFfxApiBackbufferTransferFunction(swapChain->GetSwapChainDisplayMode());
++
++            const HDRMetadata& hdrMetaData = swapChain->GetHDRMetaData();
++            dispatchFg.minMaxLuminance[0] = hdrMetaData.MinLuminance;
++            dispatchFg.minMaxLuminance[1] = hdrMetaData.MaxLuminance;
++            {
++                // Acquire lock if app dispatch frame generation directly
++                cauldron::FGContextScopeLock lock(true);
++                retCode = ffx::Dispatch(m_FrameGenContext, dispatchFg);
++                CauldronAssert(ASSERT_CRITICAL, !!retCode, L"Dispatching Frame Generation failed: %d", (uint32_t)retCode);
++            }
+         }
+     }
+ 
+diff --git a/Samples/Upscalers/FidelityFX_FSR/vk/config/fsrapiconfig.json b/Samples/Upscalers/FidelityFX_FSR/vk/config/fsrapiconfig.json
+index 31a71af..5c0a1ea 100644
+--- a/Samples/Upscalers/FidelityFX_FSR/vk/config/fsrapiconfig.json
++++ b/Samples/Upscalers/FidelityFX_FSR/vk/config/fsrapiconfig.json
+@@ -29,6 +29,9 @@
+         ],
+ 
+         "RenderModuleOverrides": {
++            "FSRApiRenderModule": {
++                "DisableFrameGeneration": true
++            },
+             "SkyDomeRenderModule": {
+                 "Procedural": true
+             }
