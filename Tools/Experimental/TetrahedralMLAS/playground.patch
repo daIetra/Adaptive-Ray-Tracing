@@ -1,0 +1,545 @@
+diff --git a/src/app.cpp b/src/app.cpp
+index 227a2c0..9ec2825 100644
+--- a/src/app.cpp
++++ b/src/app.cpp
+@@ -103,6 +103,7 @@ App::App(Options options) : m_options(std::move(options)), m_width(m_options.wid
+     backendOptions.debugLayer = m_options.debugLayer;
+     backendOptions.vsync = m_options.vsync;
+     backendOptions.mlasFullBarriers = m_options.mlasFullBarriers;
++    backendOptions.instanceRefit = m_options.instanceRefit;
+     backendOptions.measureFrameTime = m_options.benchmarkFrames != 0;
+     backendOptions.reuseStaticAs = m_options.reuseStaticAs;
+     backendOptions.fsrLoader = m_options.fsrLoader;
+@@ -189,7 +190,9 @@ int App::RunBenchmark()
+ {
+     using Clock = std::chrono::steady_clock;
+     std::vector<double> cpuSubmitMs;
++    std::vector<double> cpuPoseMs;
+     std::vector<double> frameMs;
++    std::vector<double> deformMs;
+     std::vector<double> blasMs;
+     std::vector<double> blasRebuildMs;
+     std::vector<double> blasRefitMs;
+@@ -204,11 +207,14 @@ int App::RunBenchmark()
+     {
+         const float time = m_options.time + static_cast<float>(submittedFrames) * m_options.benchmarkStep;
+         const auto start = Clock::now();
+-        const auto completed = RenderFrame(time);
++        m_scene->SetAnimationTime(time);
++        const auto afterPose = Clock::now();
++        const auto completed = m_backend->RenderFrame(BuildFrameInput());
+         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+         if (submittedFrames >= m_options.warmupFrames && cpuSubmitMs.size() < m_options.benchmarkFrames)
+         {
+             cpuSubmitMs.push_back(elapsed);
++            cpuPoseMs.push_back(std::chrono::duration<double, std::milli>(afterPose - start).count());
+         }
+         ++submittedFrames;
+         if (completed && completed->frameId >= m_options.warmupFrames)
+@@ -218,6 +224,7 @@ int App::RunBenchmark()
+                 Fatal("A benchmark frame is missing GPU timestamps.");
+             }
+             frameMs.push_back(completed->frameMs);
++            deformMs.push_back(completed->deformMs);
+             const auto& as = completed->accelerationStructures;
+             blasMs.push_back(as.blasMs);
+             if (as.buildRecorded && m_backend->Diagnostics().animatedBlasCount > 0)
+@@ -274,6 +281,7 @@ int App::RunBenchmark()
+                                      {"blas", memory(blases)},
+                                      {"total", memory(total)}};
+     nlohmann::json gpuTimings{{"frame", timingStats(frameMs)},
++                              {"deform", timingStats(deformMs)},
+                               {"blas_build_refit", timingStats(blasMs)},
+                               {"blas_periodic_rebuild", timingStats(blasRebuildMs)},
+                               {"blas_refit", timingStats(blasRefitMs)},
+@@ -301,11 +309,13 @@ int App::RunBenchmark()
+                                      {"animation_start_seconds", m_options.time},
+                                      {"animation_step_seconds", m_options.benchmarkStep},
+                                      {"static_as_reuse_enabled", diagnostics.canReuseStaticAs},
++                                     {"instance_refit_enabled", m_options.instanceRefit},
+                                      {"fsr_upscaling", !m_options.fsrLoader.empty()},
+                                      {"width", m_width},
+                                      {"height", m_height},
+                                      {"max_bounces", m_options.maxBounces},
+                                      {"cpu_submit_wall_ms", timingStats(cpuSubmitMs)},
++                                     {"cpu_pose_wall_ms", timingStats(cpuPoseMs)},
+                                      {"gpu_ms", std::move(gpuTimings)},
+                                      {"initial_as_build_gpu_ms", std::move(initialBuild)},
+                                      {"device_local_memory_after_drain_bytes", std::move(localMemory)},
+diff --git a/src/assets/gltf_asset.cpp b/src/assets/gltf_asset.cpp
+index 8d4079b..0310300 100644
+--- a/src/assets/gltf_asset.cpp
++++ b/src/assets/gltf_asset.cpp
+@@ -493,6 +493,17 @@ Node ParseNode(const json& node, GltfAsset& asset)
+ 
+         ret.extras.playbackParameters.speed = extras.value("animationSpeed", 1.0f);
+         ret.extras.playbackParameters.timeOffset = extras.value("animationOffset", 0.0f);
++        if (extras.contains("tetrahedralControls"))
++        {
++            const auto controls = ParseReferences(extras, "tetrahedralControls", asset.nodes);
++            if (controls.size() != 4 || !ret.pMesh || ret.pSkin || node.contains("translation") ||
++                node.contains("rotation") || node.contains("scale") || node.contains("matrix"))
++            {
++                Fatal("A tetrahedral partition requires four controls and a mesh with identity local TRS.");
++            }
++            ret.tetrahedron.emplace();
++            std::copy(controls.begin(), controls.end(), ret.tetrahedron->controls.begin());
++        }
+     }
+ 
+     return ret;
+@@ -903,6 +914,33 @@ void GltfAsset::DeriveNodeInfo()
+         }
+     }
+ 
++    for (const auto& node : nodes)
++    {
++        if (!node->tetrahedron)
++        {
++            continue;
++        }
++        auto& tetrahedron = *node->tetrahedron;
++        for (const auto* control : tetrahedron.controls)
++        {
++            if (!control || control == node.get() || control->tetrahedron ||
++                control->info.pParent != node->info.pParent)
++            {
++                Gltf::Fatal("The four tetrahedral controls must be sibling translation nodes.");
++            }
++            node->info.rigidAnimationTarget |= control->info.rigidAnimationTarget;
++        }
++        const auto& c = tetrahedron.controls;
++        const float3 p = c[0]->translation;
++        const float4x4 rest(float4(c[1]->translation - p, 0), float4(c[2]->translation - p, 0),
++                            float4(c[3]->translation - p, 0), float4(p, 1));
++        if (!std::isfinite(glm::determinant(rest)) || std::abs(glm::determinant(rest)) < 1e-8f)
++        {
++            Gltf::Fatal("A rest-pose tetrahedron is degenerate.");
++        }
++        tetrahedron.toRestBasis = glm::inverse(rest);
++    }
++
+     // Iterate through all nodes to fill in Node::info
+     std::vector<Gltf::Node*> nodesToVisit;
+     for (const auto& pNode : nodes)
+diff --git a/src/assets/gltf_asset.h b/src/assets/gltf_asset.h
+index 9f30d27..052d304 100644
+--- a/src/assets/gltf_asset.h
++++ b/src/assets/gltf_asset.h
+@@ -23,6 +23,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <cstdio>
+ #include <memory>
+@@ -303,6 +304,12 @@ struct NodeInfo
+     PlaybackParameters localPlaybackParameters{};
+ };
+ 
++struct TetrahedralPartition
++{
++    std::array<Node*, 4> controls{};
++    float4x4 toRestBasis{1.0f};
++};
++
+ struct Node
+ {
+     // camera not supported
+@@ -317,6 +324,7 @@ struct Node
+     std::string name;
+     ExternalAsset* pExternalAsset = nullptr;
+     NodeExtras extras{};
++    std::optional<TetrahedralPartition> tetrahedron;
+ 
+     // Derived values for each node
+     NodeInfo info{};
+diff --git a/src/assets/gltf_state.cpp b/src/assets/gltf_state.cpp
+index d6954c8..8d1b88c 100644
+--- a/src/assets/gltf_state.cpp
++++ b/src/assets/gltf_state.cpp
+@@ -310,7 +310,26 @@ void GltfState::UpdateWorldTransforms()
+         stack.pop_back();
+         const size_t index = NodeIndex(source);
+         Gltf::NodePose& pose = m_nodes[index];
+-        const float4x4 local = ComposeTrs(pose.translation, pose.rotation, pose.scale);
++        float4x4 local;
++        if (source->tetrahedron)
++        {
++            const auto& tetrahedron = *source->tetrahedron;
++            const auto& c = tetrahedron.controls;
++            const float3 p = Node(c[0]).translation;
++            const float4x4 deformed(float4(Node(c[1]).translation - p, 0),
++                                    float4(Node(c[2]).translation - p, 0),
++                                    float4(Node(c[3]).translation - p, 0), float4(p, 1));
++            const float determinant = glm::determinant(deformed * tetrahedron.toRestBasis);
++            if (!std::isfinite(determinant) || determinant <= 1e-5f)
++            {
++                Gltf::Fatal("A tetrahedral partition is inverted or degenerate.");
++            }
++            local = deformed * tetrahedron.toRestBasis;
++        }
++        else
++        {
++            local = ComposeTrs(pose.translation, pose.rotation, pose.scale);
++        }
+         const Gltf::Node* parent = source->info.pParent;
+         pose.world = parent ? m_nodes[NodeIndex(parent)].world * local : local;
+         visited[index] = true;
+diff --git a/src/backends/vulkan/backend.cpp b/src/backends/vulkan/backend.cpp
+index 0af8030..301a4fd 100644
+--- a/src/backends/vulkan/backend.cpp
++++ b/src/backends/vulkan/backend.cpp
+@@ -138,7 +138,7 @@ VulkanBackend::VulkanBackend(const BackendOptions& options, Window* window) : m_
+     {
+         VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+         info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+-        info.queryCount = Gpu::kFrameCount * (upscaling ? 3u : 2u);
++        info.queryCount = Gpu::kFrameCount * (upscaling ? 4u : 3u);
+         VK_CHECK(vkCreateQueryPool(m_gpu.Device(), &info, nullptr, &m_frameQueries));
+     }
+     if (window)
+@@ -254,6 +254,7 @@ void VulkanBackend::SetScene(const Scene& scene, DeformMode deformMode, const Ac
+         m_deformers[index].Update(m_gpu, commandBuffer, asset, group.State());
+     }
+     m_accelStruct.SetMlasFullBarriers(m_options.mlasFullBarriers);
++    m_accelStruct.SetInstanceRefit(m_options.instanceRefit);
+     m_accelStruct.Create(m_gpu, commandBuffer, scene, m_assetGpus, m_deformers, plan);
+     m_gpu.EndAndSubmit();
+     m_gpu.WaitForGpu();
+@@ -272,6 +273,7 @@ void VulkanBackend::RebuildAccelStructs(const AccelStructPlan& plan)
+     m_accelStruct.Reset();
+     VkCommandBuffer commandBuffer = m_gpu.Begin();
+     m_accelStruct.SetMlasFullBarriers(m_options.mlasFullBarriers);
++    m_accelStruct.SetInstanceRefit(m_options.instanceRefit);
+     m_accelStruct.Create(m_gpu, commandBuffer, *m_scene, m_assetGpus, m_deformers, plan);
+     m_gpu.EndAndSubmit();
+     m_gpu.WaitForGpu();
+@@ -347,14 +349,14 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+         return std::nullopt;
+     }
+     const bool upscaling = !m_options.fsrLoader.empty();
+-    const uint32_t queryCount = upscaling ? 3u : 2u;
++    const uint32_t queryCount = upscaling ? 4u : 3u;
+     const uint32_t queryBase = ring * queryCount;
+     const uint32_t endQuery = queryCount - 1;
+     if (m_frameQueries != VK_NULL_HANDLE)
+     {
+         if (m_frameNumber >= Gpu::kFrameCount)
+         {
+-            uint64_t timestamps[3]{};
++            uint64_t timestamps[4]{};
+             if (vkGetQueryPoolResults(m_gpu.Device(), m_frameQueries, queryBase, queryCount, sizeof(timestamps), timestamps,
+                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+             {
+@@ -362,9 +364,13 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+                 completed->frameId = m_frameNumber - Gpu::kFrameCount;
+                 const double msPerTick = m_gpu.TimestampPeriodNs() * 1e-6;
+                 completed->frameMs = (timestamps[endQuery] - timestamps[0]) * msPerTick;
++                if (m_diagnostics.deformedPrimitiveCount > 0)
++                {
++                    completed->deformMs = (timestamps[1] - timestamps[0]) * msPerTick;
++                }
+                 if (upscaling)
+                 {
+-                    completed->fsrMs = (timestamps[endQuery] - timestamps[1]) * msPerTick;
++                    completed->fsrMs = (timestamps[endQuery] - timestamps[2]) * msPerTick;
+                 }
+             }
+         }
+@@ -378,6 +384,10 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+         const auto& group = m_scene->PlaybackGroups()[index];
+         m_deformers[index].Update(m_gpu, commandBuffer, m_scene->Asset(group.assetId), group.State());
+     }
++    if (m_frameQueries != VK_NULL_HANDLE)
++    {
++        vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++    }
+     m_accelStruct.Update(m_gpu, commandBuffer, *m_scene, !m_diagnostics.canReuseStaticAs || debugChanged);
+ 
+     FrameConstants constants{};
+@@ -405,7 +415,7 @@ std::optional<CompletedFrameTimings> VulkanBackend::RenderFrame(const FrameInput
+                            color.view, color.width, color.height, m_upscaler->Depth().view);
+         if (m_frameQueries != VK_NULL_HANDLE)
+         {
+-            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 1);
++            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_frameQueries, queryBase + 2);
+         }
+         m_upscaler->Dispatch(commandBuffer, constants, m_output);
+     }
+diff --git a/src/backends/vulkan/core/gpu.cpp b/src/backends/vulkan/core/gpu.cpp
+index 3f2f9be..00c5abc 100644
+--- a/src/backends/vulkan/core/gpu.cpp
++++ b/src/backends/vulkan/core/gpu.cpp
+@@ -42,7 +42,8 @@ constexpr BindlessBindingDesc kBindlessBindings[] = {
+     {Bindless::ByteBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384},
+     {Bindless::MaterialTable, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+     {Bindless::Texture, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
+-    {Bindless::JointMatrices, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
++    // Two frame slots for each of the 1,000 independent skinning poses.
++    {Bindless::JointMatrices, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+     {Bindless::DeformedPositions, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+     {Bindless::DeformedAttributes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+     {Bindless::Sampler, VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+diff --git a/src/backends/vulkan/render/accel_struct.cpp b/src/backends/vulkan/render/accel_struct.cpp
+index 97491a4..a4cb537 100644
+--- a/src/backends/vulkan/render/accel_struct.cpp
++++ b/src/backends/vulkan/render/accel_struct.cpp
+@@ -34,6 +34,22 @@ constexpr uint32_t kFullRebuildInterval = 64; // periodic rebuild keeps refit qu
+ constexpr VkBufferUsageFlags kBuildInputUsage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+ constexpr uint64_t kBuildInputAlignment = 16;
+ 
++void ConfigureInstanceBuild(VkAccelerationStructureBuildGeometryInfoKHR& info,
++                            VkAccelerationStructureKHR previous, bool allowRefit, bool refitFrame)
++{
++    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
++    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++    if (allowRefit)
++    {
++        info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
++        if (previous != VK_NULL_HANDLE && refitFrame)
++        {
++            info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
++            info.srcAccelerationStructure = previous;
++        }
++    }
++}
++
+ AccelerationStructure CreateAccelerationStructure(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint64_t size,
+                                                   const char* name)
+ {
+@@ -202,6 +218,12 @@ void AccelStructs::ApplyPlan(const AccelStructPlan& plan)
+     m_plan = plan;
+     MirrorPlan(plan, m_blases, m_mlases, m_instances);
+     m_mlasBuildLevels = ComputeMlasBuildLevels(m_mlases);
++    for (Mlas& mlas : m_mlases)
++    {
++        mlas.fixedChildren = std::all_of(mlas.instances.begin(), mlas.instances.end(), [this](const Instance& child) {
++            return child.accelStruct.kind == AccelStructRefKind::Blas && !m_blases[child.accelStruct.value].animated;
++        });
++    }
+ 
+     m_geometryTable = BuildGeometryTable(
+         m_blases, [this](const BlasGeometry& geometry) -> const GpuPrimitive& { return Primitive(geometry); },
+@@ -399,7 +421,7 @@ void AccelStructs::FillInstances(const std::vector<Instance>& source, const Scen
+     }
+ }
+ 
+-void AccelStructs::PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas,
++bool AccelStructs::PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas,
+                                     VkAccelerationStructureGeometryKHR& geometry,
+                                     VkAccelerationStructureBuildGeometryInfoKHR& info,
+                                     VkAccelerationStructureBuildRangeInfoKHR& range)
+@@ -409,6 +431,21 @@ void AccelStructs::PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas,
+     FillInstances(mlas.instances, scene, false, static_cast<int>(index),
+                   static_cast<VkAccelerationStructureInstanceKHR*>(instanceBuffer.mapped));
+ 
++    // An identical instance array is sufficient only for a leaf MDLAS with static BLAS children.
++    // An animated or nested child can change bounds even when its address and transform do not.
++    const bool refitFrame = m_frameCounter % kFullRebuildInterval != 0;
++    const auto previous = mlas.lastInstanceRing;
++    mlas.lastInstanceRing = m_uploadRing;
++    if (m_instanceRefit && mlas.result && mlas.fixedChildren && refitFrame && previous &&
++        *previous != m_uploadRing)
++    {
++        const size_t bytes = mlas.instances.size() * sizeof(VkAccelerationStructureInstanceKHR);
++        if (std::memcmp(instanceBuffer.mapped, mlas.instanceBuffer[*previous].mapped, bytes) == 0)
++        {
++            return false;
++        }
++    }
++
+     geometry = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+     geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+     geometry.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+@@ -417,8 +454,9 @@ void AccelStructs::PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas,
+ 
+     info = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+     info.type = VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
+-    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+-    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++    // The plan owns the complete instance list until Create/Reset. A plan or LOD topology
++    // change creates a fresh acceleration structure instead of taking the update path.
++    ConfigureInstanceBuild(info, mlas.result.handle, m_instanceRefit, refitFrame);
+     info.geometryCount = 1;
+     info.pGeometries = &geometry;
+ 
+@@ -431,13 +469,15 @@ void AccelStructs::PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas,
+         mlas.result = CreateAccelerationStructure(gpu, VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX,
+                                                   sizes.accelerationStructureSize, "Mlas");
+         mlas.scratch = gpu.CreateBuffer(
+-            sizes.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryKind::DeviceLocal, "MlasScratch",
++            m_instanceRefit ? std::max(sizes.buildScratchSize, sizes.updateScratchSize) : sizes.buildScratchSize,
++            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryKind::DeviceLocal, "MlasScratch",
+             gpu.AccelerationStructureProperties().minAccelerationStructureScratchOffsetAlignment);
+     }
+ 
+     info.dstAccelerationStructure = mlas.result.handle;
+     info.scratchData.deviceAddress = mlas.scratch.Address();
+     range = {instanceCount, 0, 0, 0};
++    return true;
+ }
+ 
+ void AccelStructs::BuildMlases(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene)
+@@ -456,14 +496,19 @@ void AccelStructs::BuildMlases(Gpu& gpu, VkCommandBuffer commandBuffer, const Sc
+         infos.resize(level.size());
+         ranges.resize(level.size());
+         rangePointers.resize(level.size());
+-        for (size_t i = 0; i < level.size(); ++i)
++        uint32_t prepared = 0;
++        for (uint32_t mlasIndex : level)
+         {
+-            PrepareMlasBuild(gpu, scene, m_mlases[level[i]], geometries[i], infos[i], ranges[i]);
+-            rangePointers[i] = &ranges[i];
++            if (PrepareMlasBuild(gpu, scene, m_mlases[mlasIndex], geometries[prepared], infos[prepared],
++                                 ranges[prepared]))
++            {
++                rangePointers[prepared] = &ranges[prepared];
++                ++prepared;
++            }
+         }
+ 
+-        const uint32_t batchSize = m_mlasFullBarriers ? 1 : static_cast<uint32_t>(level.size());
+-        for (uint32_t first = 0; first < level.size(); first += batchSize)
++        const uint32_t batchSize = m_mlasFullBarriers ? 1 : prepared;
++        for (uint32_t first = 0; first < prepared; first += batchSize)
+         {
+             vkCmdBuildAccelerationStructuresKHR(commandBuffer, batchSize, &infos[first], &rangePointers[first]);
+             Gpu::Barrier(commandBuffer, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+@@ -488,8 +533,8 @@ void AccelStructs::BuildTlas(Gpu& gpu, VkCommandBuffer commandBuffer, const Scen
+ 
+     VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+     info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+-    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+-    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++    ConfigureInstanceBuild(info, m_tlas.handle, m_instanceRefit,
++                           m_frameCounter % kFullRebuildInterval != 0);
+     info.geometryCount = 1;
+     info.pGeometries = &geometry;
+ 
+@@ -502,7 +547,8 @@ void AccelStructs::BuildTlas(Gpu& gpu, VkCommandBuffer commandBuffer, const Scen
+         m_tlas = CreateAccelerationStructure(gpu, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                              sizes.accelerationStructureSize, "Tlas");
+         m_tlasScratch = gpu.CreateBuffer(
+-            sizes.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryKind::DeviceLocal, "TlasScratch",
++            m_instanceRefit ? std::max(sizes.buildScratchSize, sizes.updateScratchSize) : sizes.buildScratchSize,
++            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryKind::DeviceLocal, "TlasScratch",
+             gpu.AccelerationStructureProperties().minAccelerationStructureScratchOffsetAlignment);
+     }
+ 
+diff --git a/src/backends/vulkan/render/accel_struct.h b/src/backends/vulkan/render/accel_struct.h
+index 8497d22..012ebac 100644
+--- a/src/backends/vulkan/render/accel_struct.h
++++ b/src/backends/vulkan/render/accel_struct.h
+@@ -49,6 +49,7 @@ public:
+     bool SetDebugVisualization(const DebugSelection& selection);
+     // Debug aid: build each MLAS on its own with a barrier after it, instead of batching each level.
+     void SetMlasFullBarriers(bool enable) { m_mlasFullBarriers = enable; }
++    void SetInstanceRefit(bool enable) { m_instanceRefit = enable; }
+ 
+     VkAccelerationStructureKHR Tlas() const { return m_tlas.handle; }
+     // Geometry table for the frame slot recorded by the most recent Create/Update.
+@@ -87,6 +88,8 @@ private:
+         Buffer instanceBuffer[Gpu::kFrameCount];
+         AccelerationStructure result;
+         Buffer scratch;
++        std::optional<uint32_t> lastInstanceRing;
++        bool fixedChildren = false;
+     };
+ 
+     void ApplyPlan(const AccelStructPlan& plan);
+@@ -95,7 +98,7 @@ private:
+     void BuildBlas(Gpu& gpu, VkCommandBuffer commandBuffer, Blas& blas, bool allowUpdate);
+     // Fills the instance buffer and build description for one MLAS, creating its storage on first use. Records
+     // nothing; `info.pGeometries` points at `geometry`, which must outlive the build command.
+-    void PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas, VkAccelerationStructureGeometryKHR& geometry,
++    bool PrepareMlasBuild(Gpu& gpu, const Scene& scene, Mlas& mlas, VkAccelerationStructureGeometryKHR& geometry,
+                           VkAccelerationStructureBuildGeometryInfoKHR& info,
+                           VkAccelerationStructureBuildRangeInfoKHR& range);
+     void BuildMlases(Gpu& gpu, VkCommandBuffer commandBuffer, const Scene& scene);
+@@ -122,6 +125,7 @@ private:
+     DebugMembership m_membership;
+     std::vector<std::vector<uint32_t>> m_mlasBuildLevels; // see ComputeMlasBuildLevels
+     bool m_mlasFullBarriers = false;
++    bool m_instanceRefit = false;
+     std::vector<Instance> m_instances;
+     std::vector<GeometryInfo> m_geometryTable;
+ 
+diff --git a/src/options.cpp b/src/options.cpp
+index 0709d9e..fde6482 100644
+--- a/src/options.cpp
++++ b/src/options.cpp
+@@ -138,6 +138,7 @@ std::string Options::Usage()
+            "  --no-vsync              Disable vertical sync in the interactive path.\n"
+            "  --mdlas-full-barriers   Debug: build MDLASes one at a time with a full memory barrier after each.\n"
+            "  --reuse-static-as       Keep unchanged BLAS/TLAS for a static scene without deformation.\n"
++           "  --instance-refit        Refit fixed-topology TLAS/MDLAS with periodic rebuilds.\n"
+            "  --debug                 Enable the Vulkan validation layers.\n"
+            "  --help, -h              Print this message and exit.\n";
+ }
+@@ -325,6 +326,10 @@ Options Options::Parse(int argc, char** argv)
+         {
+             options.vsync = false;
+         }
++        else if (argument == "--instance-refit")
++        {
++            options.instanceRefit = true;
++        }
+         // Accept old name for MDLAS too
+         else if ((argument == "--mdlas-full-barriers") || (argument == "--mlas-full-barriers"))
+         {
+diff --git a/src/options.h b/src/options.h
+index c3c53f7..316e242 100644
+--- a/src/options.h
++++ b/src/options.h
+@@ -113,6 +113,7 @@ struct Options
+     bool debugLayer = false;
+     bool vsync = true;
+     bool mlasFullBarriers = false;
++    bool instanceRefit = false;
+     bool reuseStaticAs = false;
+ 
+     // Throws std::runtime_error with a usage message on invalid input.
+diff --git a/src/render/accel_struct_runtime.h b/src/render/accel_struct_runtime.h
+index cfb011c..94afde6 100644
+--- a/src/render/accel_struct_runtime.h
++++ b/src/render/accel_struct_runtime.h
+@@ -331,8 +331,15 @@ std::vector<GeometryInfo> BuildGeometryTable(std::vector<Blas>& blases, Primitiv
+                 const DeformedGeometrySrvs deformed = deformedFor(geometry);
+                 const uint32_t floatType = static_cast<uint32_t>(Gltf::AccessorComponentType::Float);
+                 info.positions = {deformed.positionSrv, 0, sizeof(float3), floatType};
+-                info.normals = {deformed.attributeSrv, 0, sizeof(VertexAttributes), floatType};
+-                info.uvs = {deformed.attributeSrv, sizeof(float3), sizeof(VertexAttributes), floatType};
++                // Preserve absent attributes, especially the geometric-normal fallback.
++                if (info.normals.bufferIndex != kInvalidBindlessIndex)
++                {
++                    info.normals = {deformed.attributeSrv, 0, sizeof(VertexAttributes), floatType};
++                }
++                if (info.uvs.bufferIndex != kInvalidBindlessIndex)
++                {
++                    info.uvs = {deformed.attributeSrv, sizeof(float3), sizeof(VertexAttributes), floatType};
++                }
+             }
+             info.indices = ToAccessorInfo(primitive.indices);
+             info.joints = ToAccessorInfo(primitive.joints);
+diff --git a/src/render/backend.h b/src/render/backend.h
+index 2b20dfd..bc5e306 100644
+--- a/src/render/backend.h
++++ b/src/render/backend.h
+@@ -44,6 +44,7 @@ struct BackendOptions
+     bool debugLayer = false;
+     bool vsync = true;
+     bool mlasFullBarriers = false;
++    bool instanceRefit = false;
+     bool measureFrameTime = false;
+     bool reuseStaticAs = false;
+     std::wstring fsrLoader;
+@@ -133,6 +134,7 @@ struct CompletedFrameTimings
+ {
+     uint64_t frameId = 0;
+     double frameMs = 0.0;
++    double deformMs = 0.0;
+     AccelerationStructurePassTimes accelerationStructures;
+     double traceMs = 0.0;
+     std::optional<double> fsrMs;
