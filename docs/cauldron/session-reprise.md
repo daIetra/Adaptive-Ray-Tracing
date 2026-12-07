@@ -29,4 +29,4 @@
 
 ## Phase-one closeout
 
-Le profil de performance est `classic-refit` avec le pipeline KHR corrigé. L'option `hybrid-refit` réintègre la sélection éloignée et son hystérésis dans le cache MDLAS actuel. Le [contrôle de 60 trames](phase-one-validation.md) confirme des MDLAS actifs, une capture RVB identique et un temps GPU supérieur au classique. Le travail ciblé sur le parcours proche est suspendu. Le [rapport technique en anglais](amd-rt-mlas-phase-one.md) résume les mesures et les informations attendues pour une reprise.
+Le profil de performance est `classic-refit` avec le pipeline KHR corrigé. L'option `hybrid-refit` réintègre la sélection éloignée et son hystérésis dans le cache MDLAS actuel. Le [contrôle de 60 trames](phase-one-validation.md) confirme des MDLAS actifs, une capture RVB identique et un temps GPU supérieur au classique. Les causes du surcoût en vue proche restent à isoler. Le [rapport technique en anglais](amd-rt-mlas-phase-one.md) résume les mesures et les limites du profilage. La [feuille de route](../ROADMAP.md) décrit les travaux prévus.

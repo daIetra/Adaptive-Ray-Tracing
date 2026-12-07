@@ -2,7 +2,7 @@
 
 ## Profiles and results
 
-The performance reference uses the optimized shadow classifier, adaptive shadow refinement, adaptive-screen HSR, classic Vulkan BLAS/TLAS and the validated skinned BLAS refit. The experimental hybrid also runs the current MDLAS cache and the triangle-only query specialization in the same rendering pipeline. Only the acceleration-structure layout changes in the following same-binary comparison.
+The performance reference uses the optimized shadow classifier, adaptive shadow refinement, adaptive-screen HSR, classic Vulkan BLAS/TLAS and the validated skinned BLAS refit. The same-binary comparison changes the acceleration-structure layout and its required Vulkan pipeline permutation. The experimental hybrid uses the current MDLAS cache and the triangle-only query specialization with the same enabled rendering passes.
 
 | Native 4K, 60 measured frames, classic first | Corrected classic-refit | Experimental hybrid-refit |
 |---|---:|---:|

@@ -1,6 +1,10 @@
 # Adaptive Ray Tracing
 
-Adaptive Ray Tracing is a Vulkan research project built on AMD Cauldron 2. It reduces the work spent on real-time shadows, reflections and acceleration structures while preserving a measured image-quality target.
+Adaptive Ray Tracing is an active, experimental, open-source graphics research project built on AMD Cauldron 2 and Vulkan. It investigates how to reduce the cost of real-time shadows, reflections and acceleration structures while meeting measured image-quality targets.
+
+The initial validation campaign is complete. The next phase will study Mesa RADV on Linux, investigate dense near-field traversal and hybrid RT-MLAS routing, assess DirectX 12 / DXR feasibility, and extend matched benchmarks.
+
+**[Development roadmap](docs/ROADMAP.md)**
 
 ## Cauldron Vulkan
 
@@ -16,14 +20,13 @@ The standalone Playground prototype partitions rest-pose geometry into static mi
 
 The final standard-driver campaign measured KHR layouts up to **25,000 plants** at native 1080p, 1440p and 4K. In both 120-frame 1080p orders, flat cages used **3.39–3.41 ms GPU** against **9.27–9.45 ms** for uncut GPU skinning. The cage path had higher CPU wall time. These figures come from off-screen passes. The host driver no longer exposed RT-MLAS during this campaign, so the scale and resolution results cover KHR only.
 
-The existing classic renderer remains the default. The tetrahedral prototype is optional, and the final MDLAS refit, spatial workload and dual-pipeline probes are isolated on the research branch. The RT-MLAS investigation is paused. [Final technical report for AMD](docs/cauldron/amd-rt-mlas-final.md) · [Phase-two study](docs/cauldron/phase-two-tetrahedral-mlas.md)
+The existing classic renderer remains the default. The tetrahedral prototype is optional, and the final MDLAS refit, spatial workload and dual-pipeline probes are isolated on the research branch. [Final technical report for AMD](docs/cauldron/amd-rt-mlas-final.md) · [Phase-two study](docs/cauldron/phase-two-tetrahedral-mlas.md)
 
 ## Integration and reproduction
 
 - [Pinned dependencies, clean setup and build](docs/DEPENDENCIES.md)
 - [Build, component boundaries and benchmark commands](docs/cauldron/phase-one-validation.md)
 - [Final and historical benchmarks](docs/BENCHMARKS.md)
-- [Development status](docs/ROADMAP.md)
 - [Known issues](https://github.com/daIetra/Adaptive-Ray-Tracing/issues)
 
 The project retains applicable [AMD licensing](docs/license.md), [third-party notices](3rdpartynotice.md) and source headers. Obtain the experimental driver, legacy FidelityFX SDK, build dependencies and scene assets from their original distributions. This is independent research using AMD technology.

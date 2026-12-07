@@ -4,7 +4,7 @@
 
 Adaptive Ray Tracing tested `VK_AMDX_multi_level_acceleration_structure` on Radeon RX 9070 with Cauldron 2 and a focused Vulkan ray probe. RT-MLAS reduced acceleration-structure memory and recurring build cost in several distant and dynamic workloads. Dense near-field traversal remained slower in the probe and in the Cauldron workloads where MDLAS coverage was high. The corrected classic BLAS/TLAS path remains the default layout family and `classic-refit` is the performance reference. The experimental one-TLAS `hybrid-refit` remains available with a distance-based selection policy and hysteresis.
 
-Targeted RT-MLAS near-field optimization is temporarily suspended pending new technical information or profiling capabilities that can separate the relevant costs.
+The phase-one tests left the causes of the near-field slowdown unresolved. Profiling that separates the relevant costs remains a priority for the next phase. [Development roadmap](../ROADMAP.md)
 
 ## Observations
 
