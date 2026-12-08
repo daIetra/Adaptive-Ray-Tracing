@@ -46,3 +46,7 @@ Screen configurations at 60–120 frames, validate at 240–300, and run final c
 ## Phase-one full-pipeline validation
 
 The historical component studies below use their own controls. The matched current comparison enables the optimized shadows and HSR together and tests corrected classic-refit against the experimental one-TLAS hybrid assembly. See [settings, timings and reproduction](cauldron/phase-one-validation.md).
+
+## Quake II RTX game validation
+
+See [Quake II RTX validation](QUAKE-II-RTX.md) for the matched native-resolution matrix, AS capacity measurements, image screening and preliminary AMDX flag-only ablation. Raw game artifacts are pending publication; the extended campaign is incomplete.
