@@ -47,3 +47,10 @@ See the [final report](cauldron/amd-rt-mlas-final.md), [phase-one validation](ca
 - Complete the matched whole-pipeline comparison of the pre-custom baseline, optimized `classic-refit` and experimental `hybrid-refit`. Match the driver, scene, camera trajectory, resolution and image-quality criteria. Use longer runs in both orders to confirm screening results.
 - Investigate interactions with denoising, FidelityFX Super Resolution (FSR) and existing rendering pipelines. Measure timing and image quality with controlled changes to those settings.
 - Publish reproducible configurations, commands and benchmark data. Document successful approaches, negative results and hardware and driver limitations.
+
+### Quake II RTX real-game research (in progress)
+
+- Initial Vulkan game integration and matched 1080p/1440p/4K ray-query replay completed. See [results](QUAKE-II-RTX.md).
+- Complete the optimization matrix, retry invalid 1440p RT-pipeline coverage, validate conditional pipeline selection and semantic hit equivalence.
+- Investigate AMDX flag-only overhead with matched shader and hierarchy controls; distinguish compiler, traversal and metadata costs.
+- Evaluate repeated multi-BLAS hierarchies, cross-placement pose sharing, spatial grouping and changing-content MDLAS UPDATE. Publish raw evidence and source patches after review.
