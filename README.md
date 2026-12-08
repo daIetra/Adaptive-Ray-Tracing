@@ -6,6 +6,10 @@ The initial validation campaign is complete. The next phase will study Mesa RADV
 
 **[Development roadmap](docs/ROADMAP.md)**
 
+## Real-game validation: Quake II RTX
+
+An isolated Quake II RTX v1.8.0 prototype validates native and adaptive RT-MLAS layouts on RX 9070. Classic remains faster in the matched 1080p, 1440p and 4K replay; combined TLAS/MDLAS capacity increases in this workload. A preliminary flag-only control isolates +10.2% ray-query and +7.8% RT-pipeline GPU frame-time overhead at 1080p with unchanged hierarchy. The extended optimization campaign remains in progress. See [game validation and limitations](docs/QUAKE-II-RTX.md).
+
 ## Cauldron Vulkan
 
 - **Shadows.** The eight-tap FidelityFX Shadow Classifier identifies uncertain pixels. Adaptive refinement starts at 16 rays for the first directional light and completes the 40-ray sequence where visibility is uncertain or conflicts with its neighborhood.
